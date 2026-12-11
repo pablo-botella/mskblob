@@ -19,10 +19,18 @@ over its entry's byte range.
 
 ## Build
 
+With MSVC, from a Visual Studio developer command prompt — the x86 one for a
+32-bit tool that runs on any Windows, the x64 one for 64 bits:
+
 ```bat
-build.bat          :: MSVC, 32-bit, static CRT (runs on any Windows)
-build.bat x64      :: MSVC, 64-bit
-make               :: gcc / MinGW / clang
+cl /nologo /W4 /O2 /MT /std:c11 /Fe:mskblob-c.exe mskblob.c mskblob_cli.c
+```
+
+With gcc, MinGW or clang:
+
+```
+make               # the system's C compiler
+make CC=clang      # or the one you name
 ```
 
 ## Tool
@@ -36,7 +44,8 @@ mskblob-c get    <file.blob> <key> [outfile] extract one entry (by key, else by 
 ```
 
 Exit code is 0 on success, 1 on any failure, 2 on usage errors. Output is plain
-text.
+text. `list` prints one line per entry — name, size, crc32, flags, filename —
+and ends it with `mime=<type>` on the entries that declare a `Content-Type`.
 
 ## Library
 
@@ -81,12 +90,38 @@ Functions:
 
 Every function returns `MSKBLOB_OK` (0) or a negative `mskblob_error`.
 
+An entry's `restype` is a set of flags, the same ones in `mskblob.h` and in
+`mskblob.ch`:
+
+| constant | value | name | |
+|---|---|---|---|
+| `MSKBLOB_STATIC` | `0x0001` | `static` | a file served as it is |
+| `MSKBLOB_TPL` | `0x0002` | `tpl` | an HTML template (miniskin's `html-template`) |
+| `MSKBLOB_PARSE` | `0x0004` | `parse` | a template to pre-parse when the program starts |
+| `MSKBLOB_RSP` | `0x0008` | `rsp` | a canned HTTP response — status line, headers, body — to replay (miniskin's `response`) |
+| `MSKBLOB_NOMUX` | `0x0010` | `nomux` | never routed by url, reached by key only |
+| `MSKBLOB_MSKBLOB` | `0x0100` | `mskblob` | the entry's bytes are themselves a blob |
+| `MSKBLOB_AUTO` | `0x0200` | `auto` | the blob's self-contained server configuration |
+| `MSKBLOB_PATCH` | `0x0400` | `mskblobpatch` | the control entry of a patch blob |
+
+The name is what `mskblob_restype_names` / `MskBlobRestypeNames` print. The
+first four mirror miniskin's item types; the low byte is theirs and the second
+byte is for flags of mskblob's own.
+
+The readers only report `MSKBLOB_PATCH`: making and applying patches is done
+with the Go package or the `mskblob` CLI.
+
 ## Harbour
 
 `hbmskblob.c` wraps the reader for Harbour; it is plain C against `hbapi.h`
 and builds with `hbmk2 hbmskblob.hbp` into a static library, or straight into
 a program by listing `mskblob.c` and `hbmskblob.c` in its `.hbp`.
-`test_hbmskblob.hbp` builds a test that lists a blob and checks every entry.
+`test_hbmskblob.hbp` builds a test to run against any blob
+(`test_hbmskblob <file.blob> [pattern]`): it lists the entries, with the mime
+of those that declare one, reads each one both in chunks and whole and checks
+the bytes and the crc32, checks the shape of the item array — also that one of
+the older 7-position shape is still accepted — and the flag names. Exit code
+0 when everything matches.
 
 ```xbase
 #include "mskblob.ch"

@@ -15,6 +15,7 @@ mkskill:
 - [Binary format](#binary-format)
 - [C and Harbour readers](#c-and-harbour-readers)
 - [Design notes](#design-notes)
+- [Running the tests](#running-the-tests)
 - [License](#license)
 
 ---

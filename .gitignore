@@ -1,6 +1,13 @@
 *.exe
 *.a
 *.lib
+*.o
+*.obj
+.hbmk/
+# the same binaries where they carry no extension
+/mskblob
+/capi/mskblob-c
+/capi/test_hbmskblob
 go.work
 go.work.sum
 __publish.bat

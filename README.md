@@ -49,6 +49,7 @@ another blob**, fully standalone: nothing here depends on miniskin.
 - [Binary format](#binary-format)
 - [C and Harbour readers](#c-and-harbour-readers)
 - [Design notes](#design-notes)
+- [Running the tests](#running-the-tests)
 - [License](#license)
 
 ---
@@ -923,6 +924,29 @@ rewriting the file. So the supported edit loop is explicit: `dump` → edit →
 **Sealed index, no traversal.** The runtime never resolves a request against the
 filesystem. `Handler` looks the (base-stripped) path up in the in-memory index; a
 miss is a 404. There is no way to reach a path that wasn't packed.
+
+---
+
+## Running the tests
+
+```
+go generate ./...     # first, on a fresh clone
+go vet ./...
+go test ./...
+```
+
+`go generate` goes first because `test/golden` compares every generated document
+with its sources, and one of them — the project-local Claude skill, under
+`.claude/` — is not kept in git: a fresh clone does not have it until it is
+generated. Run again after editing anything under `_mkskill/`; the release
+workflow refuses a tag whose committed documents are stale.
+
+`go test -short ./...` skips the one test that writes a large blob (about 250 MiB
+of temporary files).
+
+The C and Harbour readers have no automated tests. `capi/test_hbmskblob.prg` is a
+program to build with `hbmk2` and run against a blob; see
+[`capi/README.md`](capi/README.md).
 
 ---
 
