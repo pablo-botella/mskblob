@@ -13,6 +13,8 @@ mkskill:
 | `create` | Build a blob from a manifest |
 | `dump` | Extract a blob's asset files (all, or one by key with `-file`) |
 | `serve` | Serve one or more blobs over HTTP from a JSON config — a file, or the one a blob carries inside |
+| `diff` | Write the patch that turns one blob into another |
+| `patch` | Rebuild a blob from an older one plus a patch |
 | `generate-claude-skill` | Generate the Claude Code `SKILL.md` |
 | `generate-agent-docs` | Generate the agent-agnostic `AGENTS.md` (Cursor, Aider, …) |
 

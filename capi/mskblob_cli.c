@@ -78,10 +78,11 @@ static void list_blob(const mskblob *b, const char *pattern, int depth)
     char names[MSKBLOB_RESTYPE_NAMES_MAX];
     for (rc = mskblob_findfirst(b, pattern, &f); rc == MSKBLOB_OK; rc = mskblob_findnext(&f)) {
         const mskblob_item *it = f.item;
-        printf("%*s%-40s %12llu  0x%08x  %-14s %s\n", depth * 2, "",
+        printf("%*s%-40s %12llu  0x%08x  %-14s %s%s%s\n", depth * 2, "",
                entry_name(it), (unsigned long long)it->size, (unsigned)it->crc32,
                mskblob_restype_names(it->restype, names),
-               it->filename[0] ? it->filename : "");
+               it->filename,
+               it->mime[0] ? "  mime=" : "", it->mime); /* only when declared */
         if (it->restype & MSKBLOB_MSKBLOB) {
             mskblob *child;
             if (mskblob_open_nested(b, it, &child) == MSKBLOB_OK) {

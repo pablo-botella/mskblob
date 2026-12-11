@@ -19,6 +19,8 @@
 //   - dump                   Round-trip a blob back to files + manifest.json.
 //   - serve                  Serve one or more blobs over HTTP from a JSON config:
 //     a file, or the one a blob carries inside.
+//   - diff                   Write the patch that turns one blob into another.
+//   - patch                  Rebuild a blob from an older one plus a patch.
 //   - generate-claude-skill  Generate the Claude Code SKILL.md from the ai/ sources.
 //   - generate-agent-docs    Generate the agent-agnostic AGENTS.md (Cursor, Aider, etc.).
 //
@@ -29,11 +31,13 @@
 //
 //	info      -blob <file> [-short]
 //	list      -blob <file> [-md | -json] [-o f]
-//	manifest  -dir <dir> [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase]
+//	manifest  -dir <dir> [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
 //	create    -manifest <f> -out <blob> [-dir srcdir] [-id guid] [-base d] [-nocase] [-strict] [-skip-unchanged]
 //	dump      -blob <file> -baseout <dir> [-manifest f]   (full extraction)
 //	dump      -blob <file> -file <key> (-baseout d | -out f | -stdout)   (one entry)
 //	serve     -config <file> | -auto <blob>
+//	diff      -from <old.blob> -to <new.blob> -out <patch.blob> [-id guid]
+//	patch     -from <old.blob> -diff <patch.blob> -out <new.blob>
 //	generate-claude-skill [-dst f] [-global] [-force]
 //	generate-agent-docs   [-dst f] [-force]
 //
@@ -64,11 +68,13 @@ import (
 	"path"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/pablo-botella/mskblob"
+	"github.com/pablo-botella/mskblob/mskpatch"
 )
 
 // started is captured at program start, so create/dump can report the total
@@ -113,6 +119,10 @@ func main() {
 		err = cmdDump(os.Args[2:])
 	case "serve":
 		err = cmdServe(os.Args[2:])
+	case "diff":
+		err = cmdDiff(os.Args[2:])
+	case "patch":
+		err = cmdPatch(os.Args[2:])
 	case "version":
 		// two truths, both printed when both exist: the embed says which
 		// release this claims to be (from the config's version-spec); the
@@ -217,9 +227,22 @@ func renderTable(headers []string, rows [][]string, right []bool) string {
 	return sb.String()
 }
 
+// itemRows lays the entries out as a table. The KEY and MIME columns are there
+// only when some entry has one: a blob with neither lists as it always did, and
+// a key-only entry (a template, a nested blob, a patch's) is no longer nameless.
 func itemRows(items []mskblob.Item) ([]string, [][]string, []bool) {
 	headers := []string{"URL", "SIZE", "CRC32", "TYPE", "FILENAME"}
 	right := []bool{false, true, false, false, false}
+	withKey := slices.ContainsFunc(items, func(e mskblob.Item) bool { return e.Key != "" })
+	if withKey {
+		headers = slices.Insert(headers, 1, "KEY")
+		right = slices.Insert(right, 1, false)
+	}
+	withMime := slices.ContainsFunc(items, func(e mskblob.Item) bool { return e.Mime != "" })
+	if withMime {
+		headers = append(headers, "MIME")
+		right = append(right, false)
+	}
 	rows := make([][]string, len(items))
 	for i, e := range items {
 		rows[i] = []string{
@@ -228,6 +251,12 @@ func itemRows(items []mskblob.Item) ([]string, [][]string, []bool) {
 			fmt.Sprintf("0x%08X", e.CRC32),
 			e.RestType.Names(),
 			e.Filename,
+		}
+		if withKey {
+			rows[i] = slices.Insert(rows[i], 1, e.Key)
+		}
+		if withMime {
+			rows[i] = append(rows[i], e.Mime)
 		}
 	}
 	return headers, rows, right
@@ -332,10 +361,12 @@ func cmdListing(args []string) error {
 // -base (default: the scanned dir). The scan itself is Manifest.AddFolder.
 func cmdManifest(args []string) error {
 	if len(args) == 0 {
-		fmt.Println("usage: mskblob manifest -dir <dir> [-o file.json] [-base dir] [-include globs] [-exclude globs] [-recurse] [-nocase]\n\n" +
+		fmt.Println("usage: mskblob manifest -dir <dir> [-o file.json] [-base dir] [-include globs] [-exclude globs] [-recurse] [-nocase] [-mime rules.json]\n\n" +
 			"Scans -dir into a JSON manifest (header + items) you can edit before `create`.\n" +
 			"Not recursive unless -recurse; -include/-exclude are comma-separated globs on the\n" +
-			"file name; -base writes src paths relative to that dir (default: the scanned dir).")
+			"file name; -base writes src paths relative to that dir (default: the scanned dir).\n" +
+			"-mime names a JSON file of [{\"mask\": \"*.woff2\", \"mime\": \"font/woff2\"}] rules: the first\n" +
+			"mask matching a file name sets that entry's mime; a file no rule matches gets none.")
 		return nil
 	}
 	fset := flag.NewFlagSet("manifest", flag.ContinueOnError)
@@ -346,6 +377,7 @@ func cmdManifest(args []string) error {
 	exclude := fset.String("exclude", "", "comma-separated globs to exclude (matched on the file name)")
 	recurse := fset.Bool("recurse", false, "descend into subdirectories")
 	nocase := fset.Bool("nocase", false, "case-insensitive include/exclude matching; also marks the blob case-insensitive")
+	mimeFile := fset.String("mime", "", `JSON file of [{"mask": glob, "mime": type}] rules: the first mask matching a file name sets that entry's mime`)
 	if err := parseFlags(fset, args); err != nil {
 		return err
 	}
@@ -367,6 +399,13 @@ func cmdManifest(args []string) error {
 		return fmt.Errorf("manifest: no files under %q matched (include=%q, exclude=%q, recurse=%v, nocase=%v)", *dir, *include, *exclude, *recurse, *nocase)
 	}
 	m.Count = uint32(n)
+	if *mimeFile != "" {
+		rules, err := loadMimeRules(*mimeFile)
+		if err != nil {
+			return fmt.Errorf("manifest: %w", err)
+		}
+		applyMimeRules(m.Items, rules, *nocase)
+	}
 	if *nocase {
 		if dups := foldDuplicates(m.Items); len(dups) > 0 {
 			fmt.Fprintf(os.Stderr, "warning: %d case-insensitive URL collision(s) — a -nocase blob cannot hold both; fix before `create`:\n", len(dups))
@@ -381,6 +420,62 @@ func cmdManifest(args []string) error {
 		return writeJSONFile(*outFile, m)
 	}
 	return printJSON(m)
+}
+
+// mimeRule is one line of the file `manifest -mime` reads: the Content-Type to
+// declare on every scanned file whose name matches the glob.
+type mimeRule struct {
+	Mask string `json:"mask"`
+	Mime string `json:"mime"`
+}
+
+// loadMimeRules reads and checks a rules file, so a bad one stops the scan
+// instead of producing a manifest that only fails later, at `create`.
+func loadMimeRules(file string) ([]mimeRule, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("reading mime rules: %w", err)
+	}
+	var rules []mimeRule
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rules); err != nil {
+		return nil, fmt.Errorf("mime rules %s: %w (want [{\"mask\": glob, \"mime\": type}, ...])", file, err)
+	}
+	for i, r := range rules {
+		if r.Mask == "" || r.Mime == "" {
+			return nil, fmt.Errorf("mime rules %s: rule %d needs both \"mask\" and \"mime\"", file, i)
+		}
+		if _, err := path.Match(r.Mask, ""); err != nil {
+			return nil, fmt.Errorf("mime rules %s: rule %d: bad mask %q", file, i, r.Mask)
+		}
+		if strings.ContainsFunc(r.Mime, func(c rune) bool { return c < 0x20 || c == 0x7f }) {
+			return nil, fmt.Errorf("mime rules %s: rule %d: control character in mime %q", file, i, r.Mime)
+		}
+	}
+	return rules, nil
+}
+
+// applyMimeRules declares a mime on each item whose file name matches a rule;
+// rules are tried in order and the first match wins. Like -include/-exclude, the
+// mask is matched on the file name alone and, with nocase, case-insensitively.
+func applyMimeRules(items []mskblob.Item, rules []mimeRule, nocase bool) {
+	for i := range items {
+		name := path.Base(items[i].URL)
+		if nocase {
+			name = strings.ToLower(name)
+		}
+		for _, r := range rules {
+			mask := r.Mask
+			if nocase {
+				mask = strings.ToLower(mask)
+			}
+			if ok, _ := path.Match(mask, name); ok {
+				items[i].Mime = r.Mime
+				break
+			}
+		}
+	}
 }
 
 func cmdCreate(args []string) error {
@@ -464,6 +559,76 @@ func cmdCreate(args []string) error {
 		}
 	}
 	fmt.Printf("created %s with %d items (id %s, nocase %v) in %s\n", *outBlob, len(m.Items), gotID, m.NoCase || *nocase, took(started))
+	return nil
+}
+
+func cmdDiff(args []string) error {
+	if len(args) == 0 {
+		fmt.Println("usage: mskblob diff -from <old.blob> -to <new.blob> -out <patch.blob> [-id guid]\n\n" +
+			"Writes the patch that turns the old blob into the new one: an ordinary blob holding the\n" +
+			"entries of the new blob whose bytes the old one lacks, plus a control entry naming both\n" +
+			"(guid and sha256) and describing every entry of the new blob. Entries are matched by\n" +
+			"content (crc32 + size), so one that only changed its url, key or flags is not carried;\n" +
+			"one that changed a single byte is carried whole. The patch's own guid is -id, else fresh.")
+		return nil
+	}
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	from := fs.String("from", "", "the old blob")
+	to := fs.String("to", "", "the new blob")
+	out := fs.String("out", "", "output patch .blob to write")
+	id := fs.String("id", "", "guid to stamp on the patch (default: a fresh GUID)")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if *from == "" {
+		return missingFlag("diff", "-from <old.blob>")
+	}
+	if *to == "" {
+		return missingFlag("diff", "-to <new.blob>")
+	}
+	if *out == "" {
+		return missingFlag("diff", "-out <patch.blob>")
+	}
+	gotID, err := mskpatch.Diff(*from, *to, *out, mskpatch.Options{ID: *id})
+	if err != nil {
+		return fmt.Errorf("diff: %w", err)
+	}
+	fmt.Printf("created patch %s (id %s) in %s\n", *out, gotID, took(started))
+	return nil
+}
+
+func cmdPatch(args []string) error {
+	if len(args) == 0 {
+		fmt.Println("usage: mskblob patch -from <old.blob> -diff <patch.blob> -out <new.blob>\n\n" +
+			"Rebuilds the new blob, byte for byte, from the old one and a patch written by `diff`.\n" +
+			"The old blob must be the one the patch was made from (guid and sha256), and the result\n" +
+			"must match the new blob's sha256; otherwise the command fails and -out is left as it was.")
+		return nil
+	}
+	fs := flag.NewFlagSet("patch", flag.ContinueOnError)
+	from := fs.String("from", "", "the old blob")
+	diff := fs.String("diff", "", "the patch .blob written by diff")
+	out := fs.String("out", "", "output .blob to write: the new blob")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if *from == "" {
+		return missingFlag("patch", "-from <old.blob>")
+	}
+	if *diff == "" {
+		return missingFlag("patch", "-diff <patch.blob>")
+	}
+	if *out == "" {
+		return missingFlag("patch", "-out <new.blob>")
+	}
+	if err := mskpatch.Apply(*from, *diff, *out); err != nil {
+		return fmt.Errorf("patch: %w", err)
+	}
+	h, err := mskblob.ReadHeader(*out)
+	if err != nil {
+		return fmt.Errorf("patch: %w", err)
+	}
+	fmt.Printf("created %s with %d items (id %s) in %s\n", *out, h.Count, h.ID, took(started))
 	return nil
 }
 
@@ -935,7 +1100,15 @@ func mountBlobs(cfg serveConfig, self *mskblob.Blob, selfName string) (*http.Ser
 				return mskblob.DispatchAuto // unknown → 404
 			}
 			if t := tmpls[it.URL]; t != nil {
-				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				// Same order as the blob's own handler: a Content-Type already
+				// set (the config's headers), the entry's mime, the default.
+				if w.Header().Get("Content-Type") == "" {
+					ct := it.Mime
+					if ct == "" {
+						ct = "text/html; charset=utf-8"
+					}
+					w.Header().Set("Content-Type", ct)
+				}
 				if err := t.Execute(w, vars); err != nil {
 					return http.StatusInternalServerError
 				}
@@ -1185,10 +1358,12 @@ to see its own help.
 Commands:
   info     -blob <file>                  [-short]
   list     -blob <file>                  [-md | -json] [-o f]
-  manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase]
+  manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
   create   -manifest <f> -out <blob>     [-id guid] [-base d] [-nocase] [-skip-unchanged]
   dump     -blob <file> -baseout <dir>   [-manifest f]   (or: -file <key> -out f|-stdout)
   serve    -config <file> | -auto <blob>
+  diff     -from <old> -to <new> -out <patch>  [-id guid]
+  patch    -from <old> -diff <patch> -out <new>
   version                                Print the version (embed + build info)
   %s
 

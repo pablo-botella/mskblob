@@ -20,7 +20,7 @@ mkskill:
   `Bytes` and `Reader` are unaffected — a `nomux` entry is an asset reached by key.
 - **mskblob's own flags live in the second byte and demand `nomux`.** The low byte of
   `RestType` (`0x00FF`) mirrors miniskin's item types; the second (`0xFF00`) is
-  mskblob's: `Mskblob 0x0100`, `MskBlobAuto 0x0200`. An entry carrying any of them is
+  mskblob's: `Mskblob 0x0100`, `MskBlobAuto 0x0200`, `MskBlobPatch 0x0400`. An entry carrying any of them is
   never served, so `Write` requires a **key, no url and `nomux`** — and a blob holding
   one without `nomux` (packed by something else) **does not open**: refused, not read
   as a plain entry.

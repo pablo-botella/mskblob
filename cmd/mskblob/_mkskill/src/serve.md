@@ -23,7 +23,7 @@ mskblob serve -auto site.blob       # the blob carries its config
 }
 ```
 
-Each blob mounts as a sub-mux under its `base`; static entries stream lazily and **template** entries are rendered (`html/template`) with the merged variables. `vars` and `headers` exist at two levels — global and per-blob — and merge, the blob's winning. Serves HTTPS when `tls.cert`/`tls.key` are set, else plain HTTP. Only `blobs[].file` is required (`addr` defaults to `:8080`, `base` to `/`). An entry flagged `nomux` is never routed, whatever its url.
+Each blob mounts as a sub-mux under its `base`; static entries stream lazily and **template** entries are rendered (`html/template`) with the merged variables. Each goes out with the `Content-Type` it declares (`mime` in the manifest); one that declares none gets it from its url's extension when static, and `text/html` when it is a template; a `Content-Type` in `headers` overrides both for every entry of the mount. `vars` and `headers` exist at two levels — global and per-blob — and merge, the blob's winning. Serves HTTPS when `tls.cert`/`tls.key` are set, else plain HTTP. Only `blobs[].file` is required (`addr` defaults to `:8080`, `base` to `/`). An entry flagged `nomux` is never routed, whatever its url.
 
 ### Serving a blob nested in another
 

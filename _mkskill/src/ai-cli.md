@@ -9,11 +9,13 @@ mkskill:
 ```
 mskblob info     -blob <file>                  [-short]
 mskblob list     -blob <file>                  [-md | -json] [-o f]
-mskblob manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase]
+mskblob manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
 mskblob create   -manifest <f> -out <blob>     [-id guid] [-base d] [-nocase] [-skip-unchanged]
 mskblob dump     -blob <file> -baseout <dir>   [-manifest f]
 mskblob dump     -blob <file> -file <key>      (-baseout d | -out f | -stdout)
 mskblob serve    -config <file> | -auto <blob>
+mskblob diff     -from <old> -to <new> -out <patch>  [-id guid]
+mskblob patch    -from <old> -diff <patch> -out <new>
 ```
 
 `go install github.com/pablo-botella/mskblob/cmd/mskblob@latest`
@@ -26,16 +28,23 @@ mskblob serve    -config <file> | -auto <blob>
 - `list` prints a markdown doc (header section + items table) by default, or JSON
   `{id,…,items:[…]}` with `-json` (`-md`/`-json` are mutually exclusive). Output goes
   to stdout — view it, or redirect with `>` — unless `-o <file>` writes it to a file
-  (same meaning as `manifest -o`). `info -short` is a one-liner.
+  (same meaning as `manifest -o`). `info -short` is a one-liner. The table gains a
+  `KEY` column (after `URL`) only when some entry has a key, and a
+  `MIME` column only when some entry declares one; the JSON carries `"mime"` only on
+  those entries.
 - `manifest` scans `-dir` into a JSON manifest (not recursive unless `-recurse`;
   `-include`/`-exclude` globs on the file name) so flags can be reviewed by hand
   before `create`. `-base <dir>` writes `src` relative to that root (portable);
   `create -base <dir>` resolves it. `-nocase` makes the glob matching
   case-insensitive **and** marks the resulting blob case-insensitive (recorded in
   its header; `create -nocase` forces it too; `manifest -nocase` also warns about
-  case-folded duplicate URLs). `info`/`list` show the `nocase` flag.
+  case-folded duplicate URLs). `info`/`list` show the `nocase` flag. `-mime <file>`
+  reads a JSON list of rules `[{"mask": "*.woff2", "mime": "font/woff2"}, …]` and
+  writes `"mime"` on each scanned file whose **name** matches a mask: first match
+  wins, no match = no mime (served by extension). It only assigns types — it does
+  not filter files — and follows `-nocase`.
 - `create` reads a JSON manifest (`{id?, nocase?, items:[{url, src, [key],
-  [filename], [restype]}]}`, a bare `[…]` array, or a `<url>\t<src>` text list);
+  [filename], [restype], [mime]}]}`, a bare `[…]` array, or a `<url>\t<src>` text list);
   relative `src` resolves against `-base` (default: the manifest's dir). For a
   manifest with **no** src (e.g. from `list -json`), `-dir <srcdir>` fills each
   item's src as `<srcdir>/<url>` — so a blob's `list` inventory round-trips back
@@ -68,6 +77,13 @@ mskblob serve    -config <file> | -auto <blob>
   missing/duplicate destination is an error.
 - **Not updatable**: to change a blob, `dump` it (use `-manifest` to get the manifest
   too), edit, then `create`. The guid is automatic unless you pass `-id`.
+- `diff -from <old> -to <new> -out <patch> [-id guid]` writes the patch between two
+  blobs (the `mskpatch` subpackage): an ordinary blob with the new entries whose bytes
+  the old blob lacks plus a control entry (`mskblobpatch,nomux`). `patch -from <old>
+  -diff <patch> -out <new>` rebuilds the new blob byte for byte; it refuses an old blob
+  that is not the patch's origin (guid + sha256), verifies the result's sha256 and
+  leaves `-out` untouched on failure. Matching is by content: a changed entry travels
+  whole, a renamed/reflagged one does not.
 
 ### serve — a web server from a JSON config
 
@@ -91,6 +107,9 @@ mskblob serve -config server.json
 
 Mounts each blob as a sub-mux under its `base`; statics stream lazily and
 **template** entries are rendered (`html/template`) with the merged variables.
+`Content-Type` is the entry's declared `mime`; without one, by the url's extension
+for a static and `text/html; charset=utf-8` for a template. A `Content-Type` in
+`headers` overrides both for the whole mount.
 `vars` and `headers` exist at **two levels — global and per-blob** — and merge, the
 blob's winning. Serves HTTPS when `tls.cert`/`tls.key` are set, else plain HTTP
 (fine behind a Cloudflare-style tunnel that terminates TLS). Only `blobs[].file`

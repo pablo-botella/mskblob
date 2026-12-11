@@ -32,6 +32,7 @@ mkskill:
 | `-exclude` | | Comma-separated name globs to exclude |
 | `-recurse` | | Recurse into subdirectories |
 | `-nocase` | | Case-insensitive globbing; marks the blob case-insensitive |
+| `-mime` | | JSON file of `[{"mask": glob, "mime": type}]` rules: the first mask matching a file name sets that entry's `mime` |
 
 `create`:
 
@@ -70,6 +71,23 @@ mkskill:
 | `-auto` | | Blob to serve from the config **it carries inside** |
 
 > Exactly one of the two: `-config` and `-auto` cannot be combined, and nothing is merged.
+
+`diff`:
+
+| Flag | Default | Description |
+|---|---|---|
+| `-from` | | The old blob (required) |
+| `-to` | | The new blob (required) |
+| `-out` | | Output patch `.blob` (required) |
+| `-id` | fresh | Guid to stamp on the patch |
+
+`patch`:
+
+| Flag | Default | Description |
+|---|---|---|
+| `-from` | | The old blob (required) — must be the one the patch was made from |
+| `-diff` | | The patch `.blob` written by `diff` (required) |
+| `-out` | | Output `.blob`: the new blob, rebuilt byte for byte (required) |
 
 `generate-claude-skill`:
 

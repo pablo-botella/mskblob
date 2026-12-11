@@ -25,7 +25,8 @@ go install github.com/pablo-botella/mskblob/cmd/mskblob@latest    # CLI
 - **GUID sync token** — the header carries a GUID so a loader can confirm a
   deployed `.blob` matches the program that expects it.
 - **HTTP-ready** — `Blob.Handler(base)` is a drop-in `http.Handler` with ETag,
-  conditional `If-None-Match → 304`, and MIME by extension.
+  conditional `If-None-Match → 304`, and MIME by extension — or the one an entry
+  declares for itself.
 - **Nestable** — an entry can hold another blob, mounted in place with
   `Blob.OpenBlob(key)`: a whole tree of independently built, independently
   verifiable blobs ships as one file.

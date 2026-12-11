@@ -38,9 +38,23 @@ One JSON shape is used everywhere — `create` reads it; `manifest`, `dump` and
 | `key` | one of `url`/`key` | logical key — how a template or a nested blob is reached |
 | `filename` | no | recorded source name (defaults to `url`) |
 | `restype` | no | type-flag mask (defaults to `static`) |
+| `mime` | no | the `Content-Type` to serve the entry with (defaults to none: by the url's extension) |
+
+**`mime`** is optional per entry. Declare it where the extension would give the wrong
+type, or where there is no extension at all:
+
+```json
+{ "url": "site.webmanifest", "src": "site.webmanifest", "mime": "application/manifest+json" }
+{ "url": "about", "src": "about.html", "mime": "text/html; charset=utf-8" }
+```
+
+An entry without it stores nothing and is served by extension, as always. `list` and
+`dump -manifest` write the field back only for the entries that declare it — a type
+worked out from the extension is never written down — so a dump → create round trip
+gives the same blob.
 
 **`restype`** is a human flag mask: comma-separated names
-`static,tpl,parse,rsp,nomux,mskblob,auto` (empty = none). On input a hex or decimal value
+`static,tpl,parse,rsp,nomux,mskblob,auto,mskblobpatch` (empty = none). On input a hex or decimal value
 (`"0x05"`, `5`) is also accepted, but the canonical output is names.
 
 **A nested blob** is declared like any other entry — `restype: "mskblob,nomux"`, a
@@ -51,7 +65,7 @@ One JSON shape is used everywhere — `create` reads it; `manifest`, `dump` and
 { "key": "/img", "filename": "img.blob", "restype": "mskblob,nomux", "src": "dist/img.blob" }
 ```
 
-**`mskblob` and `auto` are mskblob's own flags**, and whatever carries one is never
+**`mskblob`, `auto` and `mskblobpatch` are mskblob's own flags**, and whatever carries one is never
 served: the entry must have a `key`, no `url`, and `nomux` as well. `create` refuses
 to build the blob otherwise. The blob's **self-contained server configuration** (see
 `serve -auto`) is one such entry, at a fixed key:

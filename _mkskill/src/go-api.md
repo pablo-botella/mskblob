@@ -76,6 +76,28 @@ A blob cannot include itself: `Write` rejects any item, nested or not, whose `Sr
 is the output file. The two are compared as files rather than as path strings, and
 the check runs before anything is created, so the existing file is left untouched.
 
+### Writing from a stream
+
+An item can take its bytes from `Content`, an `io.Reader`, instead of the file
+named by `Src` — an entry of another blob, bytes already in memory. The two are
+mutually exclusive: an item with both is rejected before anything is created.
+`Write` reads each `Content` once, to the end, in packing order, and never closes
+it. The output is the same file either way, so rebuilding a blob from its own
+readers, with the same id and case rule, reproduces it byte for byte:
+
+```go
+var items []mskblob.Item
+for _, it := range a.Items() {
+    items = append(items, mskblob.Item{URL: it.URL, Key: it.Key, Filename: it.Filename,
+        RestType: it.RestType, Content: a.Reader(&it)})
+}
+h := a.Header()
+mskblob.Write("copy.blob", items, mskblob.Options{ID: h.ID, NoCase: h.NoCase})
+```
+
+The self-inclusion check only sees `Src`: a `Content` reading from the output file
+itself is the caller's to avoid.
+
 ### Listing & access
 
 The package's job is to **list** what's inside and hand you the bytes — it finds
@@ -110,12 +132,15 @@ const (
 type Middleware func(w http.ResponseWriter, r *http.Request, it *Item) int
 
 func (b *Blob) Handler(base string, mw Middleware) http.Handler
-func MimeByExt(name string) string   // extension → Content-Type
+func MimeByExt(name string) string   // extension → Content-Type, for an entry that declares none
 ```
 
 `Handler` is the sub-mux described above: a `nil` middleware serves only static
 entries; a middleware sees every request (item `nil` if absent) and its return
-drives dispatch. An entry flagged `Nomux` is **not routed**: for the handler and for
+drives dispatch. A static entry goes out with the `Content-Type` it declares
+(`Item.Mime`), else with the one `MimeByExt` gives for its URL. To decide the type
+yourself, set `Content-Type` on the response in the middleware and return
+`DispatchAuto`: a header already set is left alone. An entry flagged `Nomux` is **not routed**: for the handler and for
 the middleware alike it counts as absent, and stays reachable by key. It is the **only** part touching `net/http`; everything else is
 router-agnostic, so you can also ignore `Handler` and build serving yourself from
 `GetByURL`/`Reader`.
@@ -124,14 +149,16 @@ router-agnostic, so you can also ignore `Handler` and build serving yourself fro
 
 ```go
 type Item struct {
-    URL      string   // lookup key, relative to the mount base
-    Key      string   // optional logical key
-    Filename string   // recorded source name
-    RestType RestType // type flags
-    Src      string   // build-time source path (ignored at runtime)
-    Size     uint64   // computed by Write
-    CRC32    uint32   // computed by Write (also the ETag)
-    Offset   uint64   // computed by Write
+    URL      string    // lookup key, relative to the mount base
+    Key      string    // optional logical key
+    Filename string    // recorded source name
+    RestType RestType  // type flags
+    Mime     string    // optional Content-Type; empty = not stored, served by extension
+    Src      string    // build-time source path (ignored at runtime)
+    Content  io.Reader // build-time stream, read instead of Src (not in JSON)
+    Size     uint64    // computed by Write
+    CRC32    uint32    // computed by Write (also the ETag)
+    Offset   uint64    // computed by Write
 }
 
 type RestType int32
@@ -144,6 +171,7 @@ const (
     // low byte: miniskin's flags; second byte: mskblob's own
     Mskblob      RestType = 0x0100 // the entry's bytes are themselves a blob
     MskBlobAuto  RestType = 0x0200 // the entry is the blob's self-contained server configuration
+    MskBlobPatch RestType = 0x0400 // the entry is a patch's control document (see Patches)
 )
 
 func (r RestType) Names() string  // "static,parse"  (the JSON form)
@@ -152,8 +180,10 @@ func (r RestType) String() string // "0x00000005"    (hex form)
 
 `RestType` mirrors miniskin's item `type=` flags so a blob built by miniskin
 preserves how each resource should be wired. For standalone use you typically only
-need `Static`. `Mskblob` is the one flag that isn't miniskin's: it marks a
-[nested blob](#nested-blobs), mounted with `OpenBlob` rather than served.
+need `Static`. The second byte holds mskblob's own flags, never miniskin's: `Mskblob`
+marks a [nested blob](#nested-blobs), mounted with `OpenBlob` rather than served;
+`MskBlobAuto` the configuration `serve -auto` reads; `MskBlobPatch` the control entry
+of a [patch](#patches).
 
 ---
 

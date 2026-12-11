@@ -22,6 +22,8 @@ go install github.com/pablo-botella/mskblob/cmd/mskblob@latest
 | `create` | Build a blob from a manifest |
 | `dump` | Extract a blob's asset files (all, or one by key with `-file`) |
 | `serve` | Serve one or more blobs over HTTP from a JSON config — a file, or the one a blob carries inside |
+| `diff` | Write the patch that turns one blob into another |
+| `patch` | Rebuild a blob from an older one plus a patch |
 | `generate-claude-skill` | Generate the Claude Code `SKILL.md` |
 | `generate-agent-docs` | Generate the agent-agnostic `AGENTS.md` (Cursor, Aider, …) |
 
@@ -58,6 +60,7 @@ go install github.com/pablo-botella/mskblob/cmd/mskblob@latest
 | `-exclude` | | Comma-separated name globs to exclude |
 | `-recurse` | | Recurse into subdirectories |
 | `-nocase` | | Case-insensitive globbing; marks the blob case-insensitive |
+| `-mime` | | JSON file of `[{"mask": glob, "mime": type}]` rules: the first mask matching a file name sets that entry's `mime` |
 
 `create`:
 
@@ -97,6 +100,23 @@ go install github.com/pablo-botella/mskblob/cmd/mskblob@latest
 
 > Exactly one of the two: `-config` and `-auto` cannot be combined, and nothing is merged.
 
+`diff`:
+
+| Flag | Default | Description |
+|---|---|---|
+| `-from` | | The old blob (required) |
+| `-to` | | The new blob (required) |
+| `-out` | | Output patch `.blob` (required) |
+| `-id` | fresh | Guid to stamp on the patch |
+
+`patch`:
+
+| Flag | Default | Description |
+|---|---|---|
+| `-from` | | The old blob (required) — must be the one the patch was made from |
+| `-diff` | | The patch `.blob` written by `diff` (required) |
+| `-out` | | Output `.blob`: the new blob, rebuilt byte for byte (required) |
+
 `generate-claude-skill`:
 
 | Flag | Default | Description |
@@ -124,9 +144,15 @@ mskblob list -blob img.blob -json      # JSON to stdout (redirect with > if you 
 mskblob list -blob img.blob -json -o out.json   # JSON written to a file
 ```
 
+When some entry declares its own `Content-Type`, the table gains a `MIME` column and the JSON a `"mime"` field on those entries; a blob that declares none lists as it always did. Likewise the table gains a `KEY` column, right after `URL`, when some entry has a key, so entries reached only by key are not listed nameless.
+
 ## Build a blob
 
-`create` reads a manifest and packs the bytes. The manifest may be a JSON object `{id?, nocase?, items:[{url, src, [key], [filename], [restype]}]}`, a bare `[ … ]` items array, or a text list of `"<url>\t<src>"` lines.
+`create` reads a manifest and packs the bytes. The manifest may be a JSON object `{id?, nocase?, items:[{url, src, [key], [filename], [restype], [mime]}]}`, a bare `[ … ]` items array, or a text list of `"<url>\t<src>"` lines.
+
+An item may declare the `Content-Type` it is served with — `{"url": "about", "src": "about.html", "mime": "text/html; charset=utf-8"}`. It is optional: without it nothing is stored and the type comes from the url's extension, so declare it only where the extension is missing or gives the wrong type.
+
+`manifest -mime <file>` fills it in while scanning, from a JSON list of rules — `[{"mask": "*.woff2", "mime": "font/woff2"}, {"mask": "LICENSE", "mime": "text/plain; charset=utf-8"}]`. Each mask is a glob on the file name; the first that matches wins, and a file none matches gets no `mime`. The rules only assign types: which files are scanned is still `-include` / `-exclude`.
 
 ```
 mskblob manifest -dir ./assets -include "*.png,*.jpg" -recurse -base ./assets -o img.json
@@ -188,6 +214,22 @@ mskblob dump -blob img.blob -file /patata/frita.png -stdout         # raw bytes 
 
 `-baseout` keeps the entry at its subpath; `-out` is an explicit path (a directory if it ends in a separator, then the basename is appended); `-stdout` writes the raw bytes. `-out`/`-stdout` apply only with `-file`, and a missing or duplicate destination is an error.
 
+## Patch a blob (diff → patch)
+
+When a new version of a blob mostly repeats the old one, ship the difference instead of the whole file. `diff` writes the patch; `patch` rebuilds the new blob from the old one, **byte for byte**.
+
+```
+mskblob diff  -from site-v1.blob -to site-v2.blob -out v1-to-v2.blob
+# …ship v1-to-v2.blob to where site-v1.blob lives…
+mskblob patch -from site-v1.blob -diff v1-to-v2.blob -out site-v2.blob
+```
+
+The patch is an **ordinary blob** — `info` and `list` read it like any other. It holds the entries of the new blob whose bytes the old one lacks, plus one control entry (key `mskpatch-cacfe40a-c8f3-4b29-801a-1cad04fc43bb`, flagged `mskblobpatch,nomux`, never served) naming both blobs by guid and sha256 and describing every entry of the new one. Its own guid is `-id`, else fresh.
+
+Entries are matched **by content** (crc32 + size): one that only changed its url, key, flags or mime is not carried, one that changed a single byte is carried whole — nested blobs included, since they are entries like any other. What the old blob has and the new one does not is simply left out. There is no binary delta inside an entry; a blob is a file, so any binary-delta tool works on it as is.
+
+`patch` refuses an old blob that is not the one the patch was made from — a different guid, or the right guid over different bytes — and checks the sha256 of what it rebuilt before moving it into place: on any failure `-out` is left as it was. Neither command accepts an output that is also one of its inputs.
+
 ## Serve blobs over HTTP
 
 ```
@@ -208,7 +250,7 @@ mskblob serve -auto site.blob       # the blob carries its config
 }
 ```
 
-Each blob mounts as a sub-mux under its `base`; static entries stream lazily and **template** entries are rendered (`html/template`) with the merged variables. `vars` and `headers` exist at two levels — global and per-blob — and merge, the blob's winning. Serves HTTPS when `tls.cert`/`tls.key` are set, else plain HTTP. Only `blobs[].file` is required (`addr` defaults to `:8080`, `base` to `/`). An entry flagged `nomux` is never routed, whatever its url.
+Each blob mounts as a sub-mux under its `base`; static entries stream lazily and **template** entries are rendered (`html/template`) with the merged variables. Each goes out with the `Content-Type` it declares (`mime` in the manifest); one that declares none gets it from its url's extension when static, and `text/html` when it is a template; a `Content-Type` in `headers` overrides both for every entry of the mount. `vars` and `headers` exist at two levels — global and per-blob — and merge, the blob's winning. Serves HTTPS when `tls.cert`/`tls.key` are set, else plain HTTP. Only `blobs[].file` is required (`addr` defaults to `:8080`, `base` to `/`). An entry flagged `nomux` is never routed, whatever its url.
 
 ### Serving a blob nested in another
 

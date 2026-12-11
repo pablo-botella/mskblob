@@ -3,7 +3,8 @@
  *
  * mskblob is a simple read-only pack format (github.com/pablo-botella/mskblob):
  * a 64-byte header, a 64-byte GUID, an index of entries (key, size, crc32,
- * resource-type flags, url, filename) and the entries' bytes concatenated,
+ * resource-type flags, url, filename, optional mime) and the entries' bytes
+ * concatenated,
  * uncompressed. This reader parses a blob held in memory, so it needs nothing
  * beyond the C standard library and works the same on a file read from disk,
  * on bytes just downloaded, or on an entry of another blob (nested blobs).
@@ -32,6 +33,7 @@
  *     restype   int32    resource-type flags
  *     url       string\0 http route, relative to the blob's base
  *     filename  string\0 source filename
+ *     mime      string\0 Content-Type — optional: present only when declared
  *   BLOCK D — data: concatenated bytes at dataOffset; each entry's offset is
  *     the running sum of sizes.
  *
@@ -61,6 +63,7 @@ extern "C" {
 #define MSKBLOB_NOMUX    0x0010
 #define MSKBLOB_MSKBLOB  0x0100 /* the entry's bytes are themselves a blob */
 #define MSKBLOB_AUTO     0x0200 /* the blob's self-contained server configuration */
+#define MSKBLOB_PATCH    0x0400 /* the control entry of a patch blob */
 
 typedef enum {
     MSKBLOB_OK            =  0,
@@ -84,6 +87,7 @@ typedef struct {
     uint64_t    offset;   /* data offset from the start of the blob's bytes */
     uint32_t    crc32;    /* crc32 (IEEE) of the data */
     int32_t     restype;  /* MSKBLOB_* flags */
+    const char *mime;     /* declared Content-Type ("" when the entry declares none) */
 } mskblob_item;
 
 typedef struct {
@@ -187,7 +191,7 @@ int mskblob_extract(const mskblob *b, const mskblob_item *it, const char *path);
 /* mskblob_restype_names fills buf with the comma-separated flag names of
  * restype ("static,parse"; "" when none) and returns buf. buf needs at least
  * MSKBLOB_RESTYPE_NAMES_MAX bytes. */
-#define MSKBLOB_RESTYPE_NAMES_MAX 48
+#define MSKBLOB_RESTYPE_NAMES_MAX 64
 const char *mskblob_restype_names(int32_t restype, char *buf);
 
 const char *mskblob_strerror(int err);

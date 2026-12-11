@@ -19,7 +19,8 @@ go install github.com/pablo-botella/mskblob/cmd/mskblob@latest    # CLI
 - **GUID sync token** — the header carries a GUID so a loader can confirm a
   deployed `.blob` matches the program that expects it.
 - **HTTP-ready** — `Blob.Handler(base)` is a drop-in `http.Handler` with ETag,
-  conditional `If-None-Match → 304`, and MIME by extension.
+  conditional `If-None-Match → 304`, and MIME by extension — or the one an entry
+  declares for itself.
 - **Nestable** — an entry can hold another blob, mounted in place with
   `Blob.OpenBlob(key)`: a whole tree of independently built, independently
   verifiable blobs ships as one file.
@@ -42,6 +43,7 @@ another blob**, fully standalone: nothing here depends on miniskin.
 - [Concepts](#concepts)
 - [Quick start](#quick-start)
 - [Go API](#go-api)
+- [Patches](#patches)
 - [CLI](#cli)
 - [Manifest format](#manifest-format)
 - [Binary format](#binary-format)
@@ -56,7 +58,7 @@ another blob**, fully standalone: nothing here depends on miniskin.
 | Term | What it is |
 |------|------------|
 | **Blob** | One `.blob` file: a 64-byte header, a 64-byte GUID, an index of entries, and the concatenated bytes. Self-describing and immutable. |
-| **Item** | One resource — the single unit of both a manifest and a blob's index. Declarative fields (`URL`, `Key`, `Filename`, `RestType`, `Src`) say *what* to pack; `Size`/`CRC32`/`Offset` are computed by the writer. |
+| **Item** | One resource — the single unit of both a manifest and a blob's index. Declarative fields (`URL`, `Key`, `Filename`, `RestType`, optional `Mime`, `Src` or `Content`) say *what* to pack; `Size`/`CRC32`/`Offset` are computed by the writer. |
 | **Manifest** | The interchange format: an optional id plus items. Build a blob from one, or produce one from a blob. The JSON you edit by hand. |
 | **GUID** | A random RFC-4122 v4 id stamped in the header. The sync token: a loader can demand the blob's id match what it was built against. |
 | **Base** | The URL prefix a blob is mounted under. Entry URLs are stored **relative** to it; `Handler(base)` strips the base before lookup. |
@@ -107,7 +109,8 @@ The blob is a **sub-mux**: you register only the base on your own mux and
 `Handler` routes everything below it by relative URL. The **default** handler
 (`nil` middleware) serves **only static** entries — streamed **lazily** from the
 file (nothing resident in RAM, vital for a 245 MB image set), with `ETag` = crc32
-(`If-None-Match` → `304`) and a `Content-Type` by extension. Anything else (a
+(`If-None-Match` → `304`) and a `Content-Type` by extension, unless the entry
+declares its own (`Mime`). Anything else (a
 template, or an unknown URL) is treated as if it weren't there → `404`. An entry
 flagged `nomux` is never routed at all — reach it by key.
 
@@ -212,6 +215,28 @@ A blob cannot include itself: `Write` rejects any item, nested or not, whose `Sr
 is the output file. The two are compared as files rather than as path strings, and
 the check runs before anything is created, so the existing file is left untouched.
 
+### Writing from a stream
+
+An item can take its bytes from `Content`, an `io.Reader`, instead of the file
+named by `Src` — an entry of another blob, bytes already in memory. The two are
+mutually exclusive: an item with both is rejected before anything is created.
+`Write` reads each `Content` once, to the end, in packing order, and never closes
+it. The output is the same file either way, so rebuilding a blob from its own
+readers, with the same id and case rule, reproduces it byte for byte:
+
+```go
+var items []mskblob.Item
+for _, it := range a.Items() {
+    items = append(items, mskblob.Item{URL: it.URL, Key: it.Key, Filename: it.Filename,
+        RestType: it.RestType, Content: a.Reader(&it)})
+}
+h := a.Header()
+mskblob.Write("copy.blob", items, mskblob.Options{ID: h.ID, NoCase: h.NoCase})
+```
+
+The self-inclusion check only sees `Src`: a `Content` reading from the output file
+itself is the caller's to avoid.
+
 ### Listing & access
 
 The package's job is to **list** what's inside and hand you the bytes — it finds
@@ -246,12 +271,15 @@ const (
 type Middleware func(w http.ResponseWriter, r *http.Request, it *Item) int
 
 func (b *Blob) Handler(base string, mw Middleware) http.Handler
-func MimeByExt(name string) string   // extension → Content-Type
+func MimeByExt(name string) string   // extension → Content-Type, for an entry that declares none
 ```
 
 `Handler` is the sub-mux described above: a `nil` middleware serves only static
 entries; a middleware sees every request (item `nil` if absent) and its return
-drives dispatch. An entry flagged `Nomux` is **not routed**: for the handler and for
+drives dispatch. A static entry goes out with the `Content-Type` it declares
+(`Item.Mime`), else with the one `MimeByExt` gives for its URL. To decide the type
+yourself, set `Content-Type` on the response in the middleware and return
+`DispatchAuto`: a header already set is left alone. An entry flagged `Nomux` is **not routed**: for the handler and for
 the middleware alike it counts as absent, and stays reachable by key. It is the **only** part touching `net/http`; everything else is
 router-agnostic, so you can also ignore `Handler` and build serving yourself from
 `GetByURL`/`Reader`.
@@ -260,14 +288,16 @@ router-agnostic, so you can also ignore `Handler` and build serving yourself fro
 
 ```go
 type Item struct {
-    URL      string   // lookup key, relative to the mount base
-    Key      string   // optional logical key
-    Filename string   // recorded source name
-    RestType RestType // type flags
-    Src      string   // build-time source path (ignored at runtime)
-    Size     uint64   // computed by Write
-    CRC32    uint32   // computed by Write (also the ETag)
-    Offset   uint64   // computed by Write
+    URL      string    // lookup key, relative to the mount base
+    Key      string    // optional logical key
+    Filename string    // recorded source name
+    RestType RestType  // type flags
+    Mime     string    // optional Content-Type; empty = not stored, served by extension
+    Src      string    // build-time source path (ignored at runtime)
+    Content  io.Reader // build-time stream, read instead of Src (not in JSON)
+    Size     uint64    // computed by Write
+    CRC32    uint32    // computed by Write (also the ETag)
+    Offset   uint64    // computed by Write
 }
 
 type RestType int32
@@ -280,6 +310,7 @@ const (
     // low byte: miniskin's flags; second byte: mskblob's own
     Mskblob      RestType = 0x0100 // the entry's bytes are themselves a blob
     MskBlobAuto  RestType = 0x0200 // the entry is the blob's self-contained server configuration
+    MskBlobPatch RestType = 0x0400 // the entry is a patch's control document (see Patches)
 )
 
 func (r RestType) Names() string  // "static,parse"  (the JSON form)
@@ -288,8 +319,57 @@ func (r RestType) String() string // "0x00000005"    (hex form)
 
 `RestType` mirrors miniskin's item `type=` flags so a blob built by miniskin
 preserves how each resource should be wired. For standalone use you typically only
-need `Static`. `Mskblob` is the one flag that isn't miniskin's: it marks a
-[nested blob](#nested-blobs), mounted with `OpenBlob` rather than served.
+need `Static`. The second byte holds mskblob's own flags, never miniskin's: `Mskblob`
+marks a [nested blob](#nested-blobs), mounted with `OpenBlob` rather than served;
+`MskBlobAuto` the configuration `serve -auto` reads; `MskBlobPatch` the control entry
+of a [patch](#patches).
+
+---
+
+## Patches
+
+The `mskpatch` subpackage builds and applies patches between two blobs. Given an
+old blob A and a new one B, `Diff` writes a patch blob C holding only the bytes of
+B that A lacks; `Apply` rebuilds B from A and C, **byte for byte**. A program that
+imports only `mskblob` compiles none of it.
+
+```go
+import "github.com/pablo-botella/mskblob/mskpatch"
+
+func Diff(oldPath, newPath, outPath string, opts Options) (id string, err error)
+func Apply(oldPath, patchPath, outPath string) error
+
+type Options struct {
+    ID string // the patch blob's own guid; a fresh one is generated when empty
+}
+
+const ControlKey = "mskpatch-cacfe40a-c8f3-4b29-801a-1cad04fc43bb"
+```
+
+```go
+id, err := mskpatch.Diff("site-v1.blob", "site-v2.blob", "v1-to-v2.blob", mskpatch.Options{})
+// … ship v1-to-v2.blob to where site-v1.blob lives …
+err = mskpatch.Apply("site-v1.blob", "v1-to-v2.blob", "site-v2.blob")
+```
+
+**A patch is an ordinary blob.** Besides the new bytes it carries one control entry,
+at the fixed key `ControlKey` and flagged `mskblobpatch,nomux` — key-only, never
+served. It names A and B (the guid and the sha256 of each file) and describes every
+entry of B: its names, flags and mime, and where its bytes come from.
+
+**Entries are compared by content.** An entry of B whose bytes A already has (same
+crc32 and size) travels as a reference, whatever its url, key, flags or mime were in A —
+names, flags and mime always come from B. Any other entry travels whole: change one byte
+and the entire entry goes into the patch, nested blobs included, since they are
+entries like any other. Identical new contents travel once. What A has and B does
+not is simply left out. There is no binary delta inside an entry — a blob is a file,
+so any binary-delta tool works on it as is.
+
+**Apply verifies both ends.** It refuses an old blob that is not the A the patch
+was made from — a different guid, or the right guid over different bytes. It builds
+the result aside and checks its sha256 against B's before moving it into place, so
+a failure leaves the output as it was. Neither `Diff` nor `Apply` accepts an output
+that is also one of its inputs.
 
 ---
 
@@ -298,11 +378,13 @@ need `Static`. `Mskblob` is the one flag that isn't miniskin's: it marks a
 ```
 mskblob info     -blob <file>                  [-short]
 mskblob list     -blob <file>                  [-md | -json] [-o f]
-mskblob manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase]
+mskblob manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
 mskblob create   -manifest <f> -out <blob>     [-id guid] [-base d] [-nocase] [-skip-unchanged]
 mskblob dump     -blob <file> -baseout <dir>   [-manifest f]
 mskblob dump     -blob <file> -file <key>      (-baseout d | -out f | -stdout)
 mskblob serve    -config <file> | -auto <blob>
+mskblob diff     -from <old> -to <new> -out <patch>  [-id guid]
+mskblob patch    -from <old> -diff <patch> -out <new>
 mskblob generate-claude-skill                  [-dst f] [-global] [-force]
 mskblob generate-agent-docs                    [-dst f] [-force]
 ```
@@ -359,6 +441,11 @@ $ mskblob list -blob img.blob
 | img/logo.png |    3 | 0x15BF411A | static | img/logo.png |
 ```
 
+A `KEY` column is added, right after `URL`, when some entry has a key — so an entry
+reached only by key (a template, a nested blob, a patch's entries) is not listed
+nameless — and a `MIME` column when some entry declares its own `Content-Type`. A
+blob with neither lists as above.
+
 Output flags:
 
 - `-json` — emit the manifest JSON instead of the markdown table.
@@ -384,7 +471,21 @@ mskblob manifest -dir ./assets/prod-img -base ./assets -include "*.jpg,*.png" -r
   lookups fold case (important on Linux, where `Logo.JPG` ≠ `logo.jpg`);
 - `-base` makes `src` relative to a chosen root so the manifest is portable
   (default: the scanned dir);
-- `-o` writes to a file (default: stdout).
+- `-o` writes to a file (default: stdout);
+- `-mime <file>` declares a `Content-Type` on the scanned files from a JSON list of
+  rules, each a glob on the file name and the type to give what it matches:
+
+  ```json
+  [
+    {"mask": "*.webmanifest", "mime": "application/manifest+json"},
+    {"mask": "*.woff2",       "mime": "font/woff2"},
+    {"mask": "LICENSE",       "mime": "text/plain; charset=utf-8"}
+  ]
+  ```
+
+  Rules are tried in order and the first match wins; a file no rule matches gets
+  no `mime` and is served by extension. The rules only assign types — which files
+  are scanned is still `-include` / `-exclude` — and follow `-nocase`.
 
 Every item comes out as `restype: "static"` — edit them before building.
 
@@ -401,6 +502,8 @@ mskblob create -manifest prod-img.json -out prod-img.blob -base ./assets
   directory);
 - the GUID is taken from `-id`, else the manifest's `id`, else freshly generated;
 - missing `filename` defaults to `url`; missing/zero `restype` defaults to `static`;
+- an item may declare its `Content-Type` with `"mime"`; without it nothing is stored
+  and the entry is served by its url's extension;
 - `-skip-unchanged` makes `create` a no-op when the output blob already exists with
   the **pinned** id — a pinned id is the content's identity, so no source file is
   read (just the 128-byte header) and the file is left untouched. It needs a pinned
@@ -453,7 +556,10 @@ error.
 
 The standalone server, driven by one JSON file. It mounts one or more blobs, each
 under its own base; static entries stream lazily and **template** entries are
-rendered with the configured variables. Variables and extra headers exist at two
+rendered with the configured variables. An entry goes out with the `Content-Type`
+it declares (`mime`); one that declares none gets it from its url's extension when
+static, and `text/html` when it is a template; a `Content-Type` set in `headers`
+overrides both, for every entry of the mount. Variables and extra headers exist at two
 levels — **global** and **per-blob** — and merge, with the blob's winning. Serves
 HTTPS when `tls.cert`/`tls.key` are set (or plain HTTP behind a Cloudflare-style
 tunnel).
@@ -598,6 +704,20 @@ file alone is not enough, and keep its password outside — in the environment o
 file. To use a certificate on disk instead (say, one renewed without rebuilding the
 blob), serve with `-config`.
 
+### `diff` / `patch` — ship the difference between two blobs
+
+```sh
+mskblob diff  -from site-v1.blob -to site-v2.blob -out v1-to-v2.blob
+mskblob patch -from site-v1.blob -diff v1-to-v2.blob -out site-v2.blob
+```
+
+The two commands over the [`mskpatch`](#patches) subpackage. `diff` writes the patch
+— an ordinary blob, readable with `info` and `list`, holding the entries of the new
+blob whose bytes the old one lacks plus a control entry that names both blobs and
+describes every entry of the new one; `-id` pins its guid. `patch` rebuilds the new
+blob **byte for byte**, refuses an old blob that is not the one the patch was made
+from, checks the result's sha256, and leaves `-out` untouched on any failure.
+
 ---
 
 ## Manifest format
@@ -634,9 +754,23 @@ One JSON shape is used everywhere — `create` reads it; `manifest`, `dump` and
 | `key` | one of `url`/`key` | logical key — how a template or a nested blob is reached |
 | `filename` | no | recorded source name (defaults to `url`) |
 | `restype` | no | type-flag mask (defaults to `static`) |
+| `mime` | no | the `Content-Type` to serve the entry with (defaults to none: by the url's extension) |
+
+**`mime`** is optional per entry. Declare it where the extension would give the wrong
+type, or where there is no extension at all:
+
+```json
+{ "url": "site.webmanifest", "src": "site.webmanifest", "mime": "application/manifest+json" }
+{ "url": "about", "src": "about.html", "mime": "text/html; charset=utf-8" }
+```
+
+An entry without it stores nothing and is served by extension, as always. `list` and
+`dump -manifest` write the field back only for the entries that declare it — a type
+worked out from the extension is never written down — so a dump → create round trip
+gives the same blob.
 
 **`restype`** is a human flag mask: comma-separated names
-`static,tpl,parse,rsp,nomux,mskblob,auto` (empty = none). On input a hex or decimal value
+`static,tpl,parse,rsp,nomux,mskblob,auto,mskblobpatch` (empty = none). On input a hex or decimal value
 (`"0x05"`, `5`) is also accepted, but the canonical output is names.
 
 **A nested blob** is declared like any other entry — `restype: "mskblob,nomux"`, a
@@ -647,7 +781,7 @@ One JSON shape is used everywhere — `create` reads it; `manifest`, `dump` and
 { "key": "/img", "filename": "img.blob", "restype": "mskblob,nomux", "src": "dist/img.blob" }
 ```
 
-**`mskblob` and `auto` are mskblob's own flags**, and whatever carries one is never
+**`mskblob`, `auto` and `mskblobpatch` are mskblob's own flags**, and whatever carries one is never
 served: the entry must have a `key`, no `url`, and `nomux` as well. `create` refuses
 to build the blob otherwise. The blob's **self-contained server configuration** (see
 `serve -auto`) is one such entry, at a fixed key:
@@ -698,6 +832,7 @@ BLOCK C — index (count entries, each padded to a 16-byte boundary)
   restype   int32    resource-type flags (Static, Parse, …)
   url       string\0 http route, relative to the base
   filename  string\0 source filename
+  mime      string\0 Content-Type — optional: written only when declared
   pad       \0…      to the next 16-byte boundary
 
 BLOCK D — data
@@ -709,6 +844,13 @@ Index entries are 16-byte aligned the way Windows resources are — it keeps the
 index scannable and leaves room without disturbing offsets. Because every entry
 carries its full identity, the blob is self-describing: it can be served on its
 own, and its header alone is enough to verify a deployed file (via the GUID).
+
+**The mime is the one optional field.** An entry that declares none is written
+without it — not even an empty string — so it is laid out exactly as it was before
+the field existed, and a blob that declares none is byte for byte the blob it always
+was. A reader finds the mime after the filename and takes padding for "none"; a
+reader that predates the field never looks there, since `entrysize` already tells it
+where the next entry starts. Either way the format is still version 1.
 
 Every position it records is relative to the blob's own start — `dataOffset` to
 byte 0 of the file, each entry's offset to `dataOffset`. Nothing absolute is ever

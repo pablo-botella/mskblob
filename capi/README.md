@@ -48,7 +48,7 @@ if (mskblob_open("runtime.blob", &b) != MSKBLOB_OK) ...   /* or mskblob_parse(by
 
 mskblob_find f;
 for (int rc = mskblob_findfirst(b, "*.msi", &f); rc == MSKBLOB_OK; rc = mskblob_findnext(&f)) {
-    const mskblob_item *it = f.item;                 /* key, url, filename, size, crc32, restype */
+    const mskblob_item *it = f.item;                 /* key, url, filename, size, crc32, restype, mime */
     char buf[4096];
     size_t n;
     while (mskblob_readbytes(b, it, buf, sizeof buf, &n) == MSKBLOB_OK && n > 0)
@@ -118,8 +118,10 @@ ENDIF
 | `MskBlobVerify( hBlob, aItem )`, `MskBlobVerifyAll( hBlob )`, `MskBlobExtract( hBlob, aItem, cPath )` | logical |
 | `MskBlobRestypeNames( nRestype )` | `"static,parse"` |
 
-An item array is `{ key, url, filename, size, offset, crc32, restype }`,
-addressed with the `MSKBLOB_ITEM_*` constants of `mskblob.ch`. Handles are
+An item array is `{ key, url, filename, size, offset, crc32, restype, mime }`,
+addressed with the `MSKBLOB_ITEM_*` constants of `mskblob.ch`; `mime` is the
+`Content-Type` the entry declares, `""` when it declares none (in C,
+`mskblob_item.mime`). Handles are
 garbage collected: a blob left open is closed when its last reference goes,
 and a closed handle passed to any function raises a runtime error instead of
 touching freed memory. Item arrays are checked against the blob's data region
@@ -131,7 +133,8 @@ Little-endian. Block A, 64-byte header: magic `MSPK`, version (1), flags
 (bit 0 = nocase), entry count, crc32 of the data region, offset of the data
 region. Block B, 64 bytes: the blob's GUID, zero-padded. Block C, the index:
 one record per entry, padded to 16 bytes, holding the record size, key,
-size, crc32, resource-type flags, url and filename. Block D: the entries'
+size, crc32, resource-type flags, url, filename and — only when the entry
+declares one — its mime. Block D: the entries'
 bytes, concatenated, uncompressed, in index order. The full description is in
 `mskblob.h` and in the Go package.
 

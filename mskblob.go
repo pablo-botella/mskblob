@@ -13,7 +13,7 @@
 // An [Item] is the single unit of both a manifest and a blob's index. A
 // [Manifest] (an optional id plus items) is the interchange format: build a blob
 // from one with [Write], or produce one from a blob with [Blob.Manifest]. The
-// declarative fields (URL, Key, Filename, RestType, Src) say what to pack;
+// declarative fields (URL, Key, Filename, RestType, Mime, Src) say what to pack;
 // Size/CRC32/Offset are computed by the writer — informational in a manifest and
 // ignored when building.
 //
@@ -37,6 +37,7 @@
 //	  restype   int32    resource-type flags (Static, Parse, …)
 //	  url       string\0 http route, RELATIVE to the blob's base
 //	  filename  string\0 source filename
+//	  mime      string\0 Content-Type — OPTIONAL: written only when declared
 //	  pad       \0…      to the next 16-byte boundary
 //	BLOCK D — data: concatenated bytes at dataOffset; each entry's offset is the
 //	  running sum of sizes.
@@ -107,6 +108,10 @@ const (
 	// MskBlobAuto is mskblob's own flag too: the entry is the blob's self-contained
 	// server configuration, the one a blob carries to be served on its own.
 	MskBlobAuto RestType = 0x0200
+	// MskBlobPatch is mskblob's own flag as well: the entry is the control document
+	// of a patch built by the mskpatch subpackage. Like the others it is key-only
+	// and nomux — read by key, never served.
+	MskBlobPatch RestType = 0x0400
 )
 
 // ownFlags is the second byte of a [RestType]: the flags that are mskblob's own.
@@ -136,6 +141,7 @@ var restypeNames = []struct {
 	{Nomux, "nomux"},
 	{Mskblob, "mskblob"},
 	{MskBlobAuto, "auto"},
+	{MskBlobPatch, "mskblobpatch"},
 }
 
 // Names returns the comma-separated human flag names, e.g. "static,parse", or ""
@@ -183,6 +189,8 @@ func parseRestType(raw []byte) (RestType, error) {
 			r |= Mskblob
 		case "auto":
 			r |= MskBlobAuto
+		case "mskblobpatch":
+			r |= MskBlobPatch
 		default:
 			return 0, fmt.Errorf("mskblob: unknown restype flag %q", name)
 		}
@@ -191,9 +199,10 @@ func parseRestType(raw []byte) (RestType, error) {
 }
 
 // Item is one resource: the unit of both a manifest and a blob's index. The
-// declarative fields describe what to pack; Src is the build-time source path;
-// Size/CRC32/Offset are computed by the writer — informational in a manifest and
-// ignored when building.
+// declarative fields describe what to pack; Src is the build-time source path,
+// or Content a stream to read the bytes from instead (an entry of another blob,
+// bytes already in memory); Size/CRC32/Offset are computed by the writer —
+// informational in a manifest and ignored when building.
 //
 // In JSON, restype is a human flag mask (comma-separated names, "static,parse");
 // the computed numbers are fixed-width 32-bit hex strings (0x%08X) — readable and
@@ -206,10 +215,19 @@ type Item struct {
 	Key      string
 	Filename string
 	RestType RestType
-	Src      string
-	Size     uint64
-	CRC32    uint32
-	Offset   uint64
+	// Mime, when set, is the Content-Type the entry is served with. It is optional:
+	// left empty it is not stored at all — the entry takes not one byte more — and
+	// the type is worked out from the URL's extension when serving ([MimeByExt]).
+	Mime string
+	Src  string
+	// Content, when non-nil, supplies the bytes instead of Src — the two are
+	// mutually exclusive. Write reads it once, to the end, in the order it packs
+	// the items, and never closes it: that is left to whoever opened it. It is not
+	// part of a manifest's JSON.
+	Content io.Reader
+	Size    uint64
+	CRC32   uint32
+	Offset  uint64
 }
 
 // MarshalJSON renders the item with hex-string numbers; 64-bit Size/Offset split
@@ -220,13 +238,14 @@ func (it Item) MarshalJSON() ([]byte, error) {
 		Key        string `json:"key,omitempty"`
 		Filename   string `json:"filename,omitempty"`
 		RestType   string `json:"restype"`
+		Mime       string `json:"mime,omitempty"`
 		Src        string `json:"src,omitempty"`
 		CRC32      string `json:"crc32,omitempty"`
 		SizeLow    string `json:"sizeLow,omitempty"`
 		SizeHigh   string `json:"sizeHigh,omitempty"`
 		OffsetLow  string `json:"offsetLow,omitempty"`
 		OffsetHigh string `json:"offsetHigh,omitempty"`
-	}{URL: it.URL, Key: it.Key, Filename: it.Filename, Src: it.Src, RestType: it.RestType.Names()}
+	}{URL: it.URL, Key: it.Key, Filename: it.Filename, Mime: it.Mime, Src: it.Src, RestType: it.RestType.Names()}
 	if it.CRC32 != 0 {
 		o.CRC32 = hx(it.CRC32)
 	}
@@ -240,7 +259,7 @@ func (it Item) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON reads only the declarative fields (url, key, filename, restype,
-// src). The computed numbers (crc32, size*, offset*) are ignored — they are
+// mime, src). The computed numbers (crc32, size*, offset*) are ignored — they are
 // recomputed when a blob is built, so there is nothing to parse.
 func (it *Item) UnmarshalJSON(b []byte) error {
 	var in struct {
@@ -248,6 +267,7 @@ func (it *Item) UnmarshalJSON(b []byte) error {
 		Key      string          `json:"key"`
 		Filename string          `json:"filename"`
 		RestType json.RawMessage `json:"restype"`
+		Mime     string          `json:"mime"`
 		Src      string          `json:"src"`
 	}
 	if err := json.Unmarshal(b, &in); err != nil {
@@ -257,7 +277,7 @@ func (it *Item) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
-	it.URL, it.Key, it.Filename, it.Src, it.RestType = in.URL, in.Key, in.Filename, in.Src, rt
+	it.URL, it.Key, it.Filename, it.Mime, it.Src, it.RestType = in.URL, in.Key, in.Filename, in.Mime, in.Src, rt
 	return nil
 }
 
@@ -455,8 +475,14 @@ func NewID() (string, error) {
 
 func align16(n int) int { return (n + align - 1) &^ (align - 1) }
 
-func entryBytes(key, url, filename string) int {
+// entryBytes is the size of an index entry. The mime is the entry's last string
+// and is optional: an entry that declares none is laid out exactly as it was
+// before the field existed, so such a blob is the same bytes it always was.
+func entryBytes(key, url, filename, mime string) int {
 	n := 4 + (len(key) + 1) + 8 + 4 + 4 + (len(url) + 1) + (len(filename) + 1)
+	if mime != "" {
+		n += len(mime) + 1
+	}
 	return align16(n)
 }
 
@@ -514,6 +540,14 @@ func Write(path string, items []Item, opts Options) (string, error) {
 		if in.URL == "" && in.Key == "" {
 			return "", fmt.Errorf("mskblob: item %d has neither url nor key", i)
 		}
+		if in.Src != "" && in.Content != nil {
+			return "", fmt.Errorf("mskblob: %q has both src and content: give one source of bytes", entryID(in))
+		}
+		// The mime is stored NUL-terminated and sent as a header value: a control
+		// character would cut it short in the index or break the header.
+		if strings.ContainsFunc(in.Mime, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return "", fmt.Errorf("mskblob: %q has a control character in its mime %q", entryID(in), in.Mime)
+		}
 		// An entry carrying one of mskblob's own flags is never served: a nested blob
 		// is mounted, the self-contained configuration is read. It is reached by key,
 		// so it needs one; it has no URL, which keeps it out of the routing index
@@ -548,9 +582,13 @@ func Write(path string, items []Item, opts Options) (string, error) {
 	// then read back the very bytes it appends — a loop that only ends when the disk
 	// is full. Compared as files, not as path strings, so a relative path, a link or
 	// a different spelling of the same file is caught too. Checked before anything
-	// is created: the existing file is left untouched.
+	// is created: the existing file is left untouched. An item read from Content
+	// cannot be checked this way — not reading from the output is up to the caller.
 	if out, err := os.Stat(path); err == nil {
 		for _, in := range sorted {
+			if in.Content != nil {
+				continue
+			}
 			if si, err := os.Stat(in.Src); err == nil && os.SameFile(out, si) {
 				return "", fmt.Errorf("mskblob: source %s is the output file itself: a blob cannot include itself", in.Src)
 			}
@@ -559,7 +597,7 @@ func Write(path string, items []Item, opts Options) (string, error) {
 
 	indexLen := 0
 	for _, in := range sorted {
-		indexLen += entryBytes(in.Key, in.URL, in.Filename)
+		indexLen += entryBytes(in.Key, in.URL, in.Filename, in.Mime)
 	}
 	dataOffset := metaSize + indexLen
 
@@ -599,7 +637,7 @@ func Write(path string, items []Item, opts Options) (string, error) {
 	idxBuf := make([]byte, indexLen)
 	p := 0
 	for _, e := range packed {
-		es := entryBytes(e.Key, e.URL, e.Filename)
+		es := entryBytes(e.Key, e.URL, e.Filename, e.Mime)
 		binary.LittleEndian.PutUint32(idxBuf[p:], uint32(es))
 		q := p + 4
 		q += copy(idxBuf[q:], e.Key)
@@ -612,7 +650,9 @@ func Write(path string, items []Item, opts Options) (string, error) {
 		q += 4
 		q += copy(idxBuf[q:], e.URL)
 		q++ // NUL
-		copy(idxBuf[q:], e.Filename)
+		q += copy(idxBuf[q:], e.Filename)
+		q++                      // NUL
+		copy(idxBuf[q:], e.Mime) // nothing when there is none
 		p += es
 	}
 	if _, err := f.WriteAt(idxBuf, metaSize); err != nil {
@@ -621,25 +661,31 @@ func Write(path string, items []Item, opts Options) (string, error) {
 	return id, nil
 }
 
-// pack copies each item's bytes (from Src) to w in order, returning the items
-// with Offset/Size/CRC32 computed, plus the crc32 of the whole data region.
+// pack copies each item's bytes (from Content, else Src) to w in order, returning
+// the items with Offset/Size/CRC32 computed, plus the crc32 of the whole data region.
 func pack(w io.Writer, sorted []Item, base uint64) (out []Item, dataCRC uint32, err error) {
 	dataHash := crc32.NewIEEE()
 	out = make([]Item, 0, len(sorted))
 	offset := base
 	for _, in := range sorted {
-		src, err := os.Open(in.Src)
-		if err != nil {
-			return nil, 0, fmt.Errorf("mskblob: opening source %s: %w", in.Src, err)
+		src, name := in.Content, entryID(in)
+		var file *os.File // opened here from Src, so closed here too
+		if src == nil {
+			if file, err = os.Open(in.Src); err != nil {
+				return nil, 0, fmt.Errorf("mskblob: opening source %s: %w", in.Src, err)
+			}
+			src, name = file, in.Src
 		}
 		perFile := crc32.NewIEEE()
 		n, err := io.Copy(io.MultiWriter(w, dataHash), io.TeeReader(src, perFile))
-		src.Close()
+		if file != nil {
+			file.Close()
+		}
 		if err != nil {
-			return nil, 0, fmt.Errorf("mskblob: packing %s: %w", in.Src, err)
+			return nil, 0, fmt.Errorf("mskblob: packing %s: %w", name, err)
 		}
 		out = append(out, Item{
-			URL: in.URL, Key: in.Key, Filename: in.Filename, RestType: in.RestType,
+			URL: in.URL, Key: in.Key, Filename: in.Filename, RestType: in.RestType, Mime: in.Mime,
 			Offset: offset, Size: uint64(n), CRC32: perFile.Sum32(),
 		})
 		offset += uint64(n)
@@ -700,9 +746,16 @@ func readIndex(r io.ReaderAt, count, dataOffset uint32) ([]Item, error) {
 		q += 4
 		url, n := cstr(rec[q:])
 		q += n
-		filename, _ := cstr(rec[q:])
+		filename, n := cstr(rec[q:])
+		q += n
+		// What follows the filename is the optional mime, or just the padding: an
+		// entry written without one — every entry of an older blob — reads as "".
+		mime := ""
+		if q < len(rec) {
+			mime, _ = cstr(rec[q:])
+		}
 		items = append(items, Item{
-			URL: url, Key: key, Filename: filename, RestType: restype,
+			URL: url, Key: key, Filename: filename, RestType: restype, Mime: mime,
 			Size: size, CRC32: crc, Offset: off,
 		})
 		off += size
@@ -1001,7 +1054,9 @@ type Middleware func(w http.ResponseWriter, r *http.Request, it *Item) int
 // not routed at all: it counts as absent, for mw as much as for the default
 // serving — reach it by key instead. mw returns:
 //   - [DispatchAuto] (0): the blob serves it — but the default handler serves
-//     ONLY static entries (streamed lazily, ETag = crc32, If-None-Match → 304).
+//     ONLY static entries (streamed lazily, ETag = crc32, If-None-Match → 304,
+//     Content-Type = the one mw already set on w, else the entry's Mime, else
+//     by the URL's extension — so mw overrides the type just by setting it).
 //     Anything else (template, response, or an absent URL) is treated as if it
 //     weren't there → 404. Serve those from the middleware. A nil mw is always auto.
 //   - [DispatchDone] (1): mw already wrote the response; nothing more is done.
@@ -1030,7 +1085,13 @@ func (b *Blob) Handler(base string, mw Middleware) http.Handler {
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
-			if ct := MimeByExt(it.URL); ct != "" {
+			// A Content-Type the middleware (or a handler wrapped around this
+			// one) already set is left alone: that is the hook to override it.
+			if w.Header().Get("Content-Type") == "" {
+				ct := it.Mime // the one the entry declares, when it does
+				if ct == "" {
+					ct = MimeByExt(it.URL)
+				}
 				w.Header().Set("Content-Type", ct)
 			}
 			io.Copy(w, b.Reader(it))
@@ -1041,7 +1102,8 @@ func (b *Blob) Handler(base string, mw Middleware) http.Handler {
 }
 
 // MimeByExt maps a path's extension to a Content-Type, matching miniskin's
-// static guessMime criterion.
+// static guessMime criterion. It is what an entry with no [Item.Mime] is served
+// with.
 func MimeByExt(name string) string {
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".html":

@@ -130,6 +130,7 @@ static int parse_index(mskblob *b)
         q += 16;
         total += cstr(buf + p, es, &q, &s) + 1;
         total += cstr(buf + p, es, &q, &s) + 1;
+        total += cstr(buf + p, es, &q, &s) + 1; /* mime: "" when the record ends here */
         p += es;
     }
 
@@ -161,6 +162,12 @@ static int parse_index(mskblob *b)
         n = cstr(rec, es, &q, &s);
         memcpy(b->strings + sp, s, n); b->strings[sp + n] = 0;
         it->filename = b->strings + sp; sp += n + 1;
+
+        /* The mime is optional: a record that declares none ends at the
+         * filename (or in padding), and reads as "". */
+        n = cstr(rec, es, &q, &s);
+        memcpy(b->strings + sp, s, n); b->strings[sp + n] = 0;
+        it->mime = b->strings + sp; sp += n + 1;
 
         it->offset = off;
         if (it->size > b->len || off > b->len - it->size)
@@ -562,6 +569,7 @@ const char *mskblob_restype_names(int32_t restype, char *buf)
         { MSKBLOB_NOMUX,   "nomux"   },
         { MSKBLOB_MSKBLOB, "mskblob" },
         { MSKBLOB_AUTO,    "auto"    },
+        { MSKBLOB_PATCH,   "mskblobpatch" },
     };
     size_t i, n = 0;
     buf[0] = 0;

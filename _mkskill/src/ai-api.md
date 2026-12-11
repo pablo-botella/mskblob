@@ -19,8 +19,15 @@ id, err := m.Write("dist/img.blob")       // packs everything, returns the id
 - `Item.URL` — lookup key, **relative** to the mount base (how it's served).
 - `Item.Key` — a logical id (how non-served resources like templates are reached).
 - `Item.Filename` — recorded source name; `Item.Src` — file to read at Write time.
+- `Item.Mime` — **optional** `Content-Type` for the entry (`"mime"` in a manifest).
+  Empty = nothing is stored (the entry is the same bytes as before the field existed)
+  and the type comes from the URL's extension. Declare it only where the extension is
+  missing or wrong. A control character in it is rejected by `Write`.
+- `Item.Content` — an `io.Reader` to read the bytes from instead of `Src` (e.g.
+  `other.Reader(&it)`); never both. Read once, never closed by `Write`, not in JSON;
+  the self-inclusion check only covers `Src`.
 - `Item.RestType` — type flags (`Static`, `HTMLTemplate`, `Parse`, `Response`, `Nomux`,
-  `Mskblob`).
+  `Mskblob`, `MskBlobAuto`, `MskBlobPatch`).
 - `Item.Size/CRC32/Offset` are **computed** by `Write` (ignored on input).
 - Items are written in `(URL, Key)` order, so the data and its CRC are reproducible;
   only the GUID varies unless pinned. The package-level `Write(path, items, opts)` is
@@ -93,7 +100,10 @@ func (b *Blob) Handler(base string, mw Middleware) http.Handler
 `Handler` is a **sub-mux**: register only the base on your own mux
 (`yourMux.Handle(base, b.Handler(base, mw))`) and it routes the rest by relative
 URL. The **default** (`mw == nil`) serves **only static** entries — streamed
-lazily, `ETag` = crc32, `If-None-Match` → 304, `Content-Type` by extension; anything
+lazily, `ETag` = crc32, `If-None-Match` → 304, `Content-Type` = the entry's `Mime`,
+else by extension (`MimeByExt`: unknown extensions give `application/octet-stream`) — but a
+`Content-Type` already set on the response is kept, so a middleware that returns
+`DispatchAuto` (or a handler wrapped around this one) overrides the type just by setting it; anything
 else (template, response, or an absent URL) is treated as if it weren't there → 404.
 An entry flagged `Nomux` is **never routed**: the handler takes it for absent — the
 middleware gets `nil` too — so it is reachable only by key.
@@ -120,4 +130,4 @@ mux.Handle("/site/", b.Handler("/site/", func(w http.ResponseWriter, r *http.Req
 (chi, gin, std). It is the **only** part touching `net/http`; the rest is
 router-agnostic, so you can ignore `Handler` and serve from `GetByURL`/`Reader`
 yourself. Type flags: `Static 0x01, HTMLTemplate 0x02, Parse 0x04, Response 0x08,
-Nomux 0x10` (low byte: miniskin's) and `Mskblob 0x0100, MskBlobAuto 0x0200` (second byte: mskblob's own). `RestType.Names()` / `.String()` give the name / hex forms.
+Nomux 0x10` (low byte: miniskin's) and `Mskblob 0x0100, MskBlobAuto 0x0200, MskBlobPatch 0x0400` (second byte: mskblob's own). `RestType.Names()` / `.String()` give the name / hex forms.

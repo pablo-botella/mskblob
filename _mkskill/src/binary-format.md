@@ -30,6 +30,7 @@ BLOCK C — index (count entries, each padded to a 16-byte boundary)
   restype   int32    resource-type flags (Static, Parse, …)
   url       string\0 http route, relative to the base
   filename  string\0 source filename
+  mime      string\0 Content-Type — optional: written only when declared
   pad       \0…      to the next 16-byte boundary
 
 BLOCK D — data
@@ -41,6 +42,13 @@ Index entries are 16-byte aligned the way Windows resources are — it keeps the
 index scannable and leaves room without disturbing offsets. Because every entry
 carries its full identity, the blob is self-describing: it can be served on its
 own, and its header alone is enough to verify a deployed file (via the GUID).
+
+**The mime is the one optional field.** An entry that declares none is written
+without it — not even an empty string — so it is laid out exactly as it was before
+the field existed, and a blob that declares none is byte for byte the blob it always
+was. A reader finds the mime after the filename and takes padding for "none"; a
+reader that predates the field never looks there, since `entrysize` already tells it
+where the next entry starts. Either way the format is still version 1.
 
 Every position it records is relative to the blob's own start — `dataOffset` to
 byte 0 of the file, each entry's offset to `dataOffset`. Nothing absolute is ever

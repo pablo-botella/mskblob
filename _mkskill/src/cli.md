@@ -9,11 +9,13 @@ mkskill:
 ```
 mskblob info     -blob <file>                  [-short]
 mskblob list     -blob <file>                  [-md | -json] [-o f]
-mskblob manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase]
+mskblob manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
 mskblob create   -manifest <f> -out <blob>     [-id guid] [-base d] [-nocase] [-skip-unchanged]
 mskblob dump     -blob <file> -baseout <dir>   [-manifest f]
 mskblob dump     -blob <file> -file <key>      (-baseout d | -out f | -stdout)
 mskblob serve    -config <file> | -auto <blob>
+mskblob diff     -from <old> -to <new> -out <patch>  [-id guid]
+mskblob patch    -from <old> -diff <patch> -out <new>
 mskblob generate-claude-skill                  [-dst f] [-global] [-force]
 mskblob generate-agent-docs                    [-dst f] [-force]
 ```
@@ -70,6 +72,11 @@ $ mskblob list -blob img.blob
 | img/logo.png |    3 | 0x15BF411A | static | img/logo.png |
 ```
 
+A `KEY` column is added, right after `URL`, when some entry has a key — so an entry
+reached only by key (a template, a nested blob, a patch's entries) is not listed
+nameless — and a `MIME` column when some entry declares its own `Content-Type`. A
+blob with neither lists as above.
+
 Output flags:
 
 - `-json` — emit the manifest JSON instead of the markdown table.
@@ -95,7 +102,21 @@ mskblob manifest -dir ./assets/prod-img -base ./assets -include "*.jpg,*.png" -r
   lookups fold case (important on Linux, where `Logo.JPG` ≠ `logo.jpg`);
 - `-base` makes `src` relative to a chosen root so the manifest is portable
   (default: the scanned dir);
-- `-o` writes to a file (default: stdout).
+- `-o` writes to a file (default: stdout);
+- `-mime <file>` declares a `Content-Type` on the scanned files from a JSON list of
+  rules, each a glob on the file name and the type to give what it matches:
+
+  ```json
+  [
+    {"mask": "*.webmanifest", "mime": "application/manifest+json"},
+    {"mask": "*.woff2",       "mime": "font/woff2"},
+    {"mask": "LICENSE",       "mime": "text/plain; charset=utf-8"}
+  ]
+  ```
+
+  Rules are tried in order and the first match wins; a file no rule matches gets
+  no `mime` and is served by extension. The rules only assign types — which files
+  are scanned is still `-include` / `-exclude` — and follow `-nocase`.
 
 Every item comes out as `restype: "static"` — edit them before building.
 
@@ -112,6 +133,8 @@ mskblob create -manifest prod-img.json -out prod-img.blob -base ./assets
   directory);
 - the GUID is taken from `-id`, else the manifest's `id`, else freshly generated;
 - missing `filename` defaults to `url`; missing/zero `restype` defaults to `static`;
+- an item may declare its `Content-Type` with `"mime"`; without it nothing is stored
+  and the entry is served by its url's extension;
 - `-skip-unchanged` makes `create` a no-op when the output blob already exists with
   the **pinned** id — a pinned id is the content's identity, so no source file is
   read (just the 128-byte header) and the file is left untouched. It needs a pinned
@@ -164,7 +187,10 @@ error.
 
 The standalone server, driven by one JSON file. It mounts one or more blobs, each
 under its own base; static entries stream lazily and **template** entries are
-rendered with the configured variables. Variables and extra headers exist at two
+rendered with the configured variables. An entry goes out with the `Content-Type`
+it declares (`mime`); one that declares none gets it from its url's extension when
+static, and `text/html` when it is a template; a `Content-Type` set in `headers`
+overrides both, for every entry of the mount. Variables and extra headers exist at two
 levels — **global** and **per-blob** — and merge, with the blob's winning. Serves
 HTTPS when `tls.cert`/`tls.key` are set (or plain HTTP behind a Cloudflare-style
 tunnel).
@@ -308,6 +334,20 @@ private key**, and `dump` extracts it like any entry: encrypt the key, so that t
 file alone is not enough, and keep its password outside — in the environment or in a
 file. To use a certificate on disk instead (say, one renewed without rebuilding the
 blob), serve with `-config`.
+
+### `diff` / `patch` — ship the difference between two blobs
+
+```sh
+mskblob diff  -from site-v1.blob -to site-v2.blob -out v1-to-v2.blob
+mskblob patch -from site-v1.blob -diff v1-to-v2.blob -out site-v2.blob
+```
+
+The two commands over the [`mskpatch`](#patches) subpackage. `diff` writes the patch
+— an ordinary blob, readable with `info` and `list`, holding the entries of the new
+blob whose bytes the old one lacks plus a control entry that names both blobs and
+describes every entry of the new one; `-id` pins its guid. `patch` rebuilds the new
+blob **byte for byte**, refuses an old blob that is not the one the patch was made
+from, checks the result's sha256, and leaves `-out` untouched on any failure.
 
 ---
 

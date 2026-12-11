@@ -27,7 +27,8 @@
  *   MskBlobRestypeNames( nRestype )                --> "static,parse"
  *
  * An item array has the MSKBLOB_ITEM_* positions of mskblob.ch:
- *   { key, url, filename, size, offset, crc32, restype }
+ *   { key, url, filename, size, offset, crc32, restype, mime }
+ * (mime is "" when the entry declares none).
  * Arrays are the caller's: keep as many as needed, pass any of them back.
  */
 #include "hbapi.h"
@@ -92,7 +93,7 @@ static void ret_handle(mskblob *b, void *owned)
 /* item_to_array builds the Harbour array for an entry. */
 static PHB_ITEM item_to_array(const mskblob_item *it)
 {
-    PHB_ITEM a = hb_itemArrayNew(7);
+    PHB_ITEM a = hb_itemArrayNew(8);
     hb_arraySetC(a, 1, it->key);
     hb_arraySetC(a, 2, it->url);
     hb_arraySetC(a, 3, it->filename);
@@ -100,6 +101,7 @@ static PHB_ITEM item_to_array(const mskblob_item *it)
     hb_arraySetNInt(a, 5, (HB_MAXINT)it->offset);
     hb_arraySetNInt(a, 6, (HB_MAXINT)it->crc32);
     hb_arraySetNI(a, 7, (int)it->restype);
+    hb_arraySetC(a, 8, it->mime);
     return a;
 }
 
@@ -118,6 +120,7 @@ static int array_to_item(int iParam, mskblob_item *it)
     it->offset   = (uint64_t)hb_arrayGetNInt(a, 5);
     it->crc32    = (uint32_t)hb_arrayGetNInt(a, 6);
     it->restype  = (int32_t)hb_arrayGetNI(a, 7);
+    it->mime     = hb_arrayLen(a) >= 8 ? hb_arrayGetCPtr(a, 8) : "";
     return 1;
 }
 

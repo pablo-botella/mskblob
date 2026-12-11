@@ -29,11 +29,15 @@ One JSON shape is used everywhere — `create` reads it; `manifest`, `dump` and
 }
 ```
 
-- **Declarative** (`url`, `src`, `key`, `filename`, `restype`) — what to pack. `src` is
+- **Declarative** (`url`, `src`, `key`, `filename`, `restype`, `mime`) — what to pack. `src` is
   required to build, plus at least one of `url`/`key`; the rest optional (`filename`
   defaults to `url`, `restype` to `static`).
+- **`mime`** is the entry's `Content-Type`, optional: `{"url": "about", "src": "about.html",
+  "mime": "text/html; charset=utf-8"}`. Absent = nothing stored, served by the url's
+  extension. Output (`list -json`, `dump -manifest`) carries it only for the entries
+  that declare it; a type worked out from the extension is never written down.
 - **`restype`** is a human flag mask: comma-separated names
-  `static,tpl,parse,rsp,nomux,mskblob,auto` (empty = none). On input a hex/decimal value
+  `static,tpl,parse,rsp,nomux,mskblob,auto,mskblobpatch` (empty = none). On input a hex/decimal value
   (`"0x05"`, `5`) is also accepted. A nested blob is
   `{"key": "/img", "restype": "mskblob,nomux", "src": "dist/img.blob"}` — key, no url,
   `nomux`, and a `.blob` as source; each level has its own manifest, built bottom up.
@@ -56,7 +60,9 @@ BLOCK A — header (64 bytes)
   8  count u32 · 12 dataCRC u32 (crc32 of block D) · 16 dataOffset u32 · pad→64
 BLOCK B — id (64 bytes): guid ASCII, zero-padded (the sync token)
 BLOCK C — index (count entries, each padded to a 16-byte boundary)
-  entrysize u32 · key\0 · size u64 · crc32 u32 · restype i32 · url\0 · filename\0 · pad→16
+  entrysize u32 · key\0 · size u64 · crc32 u32 · restype i32 · url\0 · filename\0 · [mime\0] · pad→16
+  (mime is written only when declared: an entry without one is laid out as it always was,
+   and an older reader skips it by entrysize — still version 1)
 BLOCK D — data: concatenated bytes at dataOffset; each entry's offset is the
   running sum of the preceding sizes
 ```

@@ -399,6 +399,7 @@ func TestRestTypeNamesAndParse(t *testing.T) {
 		{mskblob.Mskblob | mskblob.Nomux, "nomux,mskblob"},
 		{mskblob.MskBlobAuto | mskblob.Nomux, "nomux,auto"},
 		{mskblob.MskBlobAuto, "auto"},
+		{mskblob.MskBlobPatch | mskblob.Nomux, "nomux,mskblobpatch"},
 	}
 	for _, c := range cases {
 		if got := c.r.Names(); got != c.names {
@@ -767,14 +768,15 @@ func TestWriteRejectsOutputAsSource(t *testing.T) {
 // The flag values are part of the binary format: miniskin's in the low byte,
 // mskblob's own in the second one.
 func TestOwnFlagsLiveInSecondByte(t *testing.T) {
-	if mskblob.Mskblob != 0x0100 || mskblob.MskBlobAuto != 0x0200 {
-		t.Fatalf("Mskblob = %#x, MskBlobAuto = %#x; want 0x100, 0x200", uint32(mskblob.Mskblob), uint32(mskblob.MskBlobAuto))
+	if mskblob.Mskblob != 0x0100 || mskblob.MskBlobAuto != 0x0200 || mskblob.MskBlobPatch != 0x0400 {
+		t.Fatalf("Mskblob = %#x, MskBlobAuto = %#x, MskBlobPatch = %#x; want 0x100, 0x200, 0x400",
+			uint32(mskblob.Mskblob), uint32(mskblob.MskBlobAuto), uint32(mskblob.MskBlobPatch))
 	}
 	const miniskin = mskblob.Static | mskblob.HTMLTemplate | mskblob.Parse | mskblob.Response | mskblob.Nomux
 	if miniskin&^0x00FF != 0 {
 		t.Errorf("a miniskin flag left the low byte: %#x", uint32(miniskin))
 	}
-	if own := mskblob.Mskblob | mskblob.MskBlobAuto; own&^0xFF00 != 0 {
+	if own := mskblob.Mskblob | mskblob.MskBlobAuto | mskblob.MskBlobPatch; own&^0xFF00 != 0 {
 		t.Errorf("an own flag left the second byte: %#x", uint32(own))
 	}
 }
@@ -922,4 +924,324 @@ func TestHandlerDoesNotRouteNomux(t *testing.T) {
 	if data, err := b.Bytes(it); err != nil || string(data) != "private" {
 		t.Errorf("nomux entry by key = %q, %v", data, err)
 	}
+}
+
+// Content writes an entry from a stream instead of a file: rebuilding a blob from
+// another blob's own readers, with the same id and case rule, gives the very same
+// file, byte for byte — the stream leaves no trace in the output.
+func TestWriteFromContent(t *testing.T) {
+	dir := t.TempDir()
+	items := writeSources(t, dir, map[string][]byte{"a.html": []byte("<p>a</p>"), "b.css": []byte("body{}"), "empty": nil})
+	items = append(items, mskblob.Item{Key: "/tpl/t", Filename: "t.tpl", RestType: mskblob.HTMLTemplate, Content: strings.NewReader("{{.X}}")})
+	opts := mskblob.Options{ID: "00000000-0000-4000-8000-000000000001", NoCase: true}
+	orig := filepath.Join(dir, "orig.blob")
+	if _, err := mskblob.Write(orig, items, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	src, err := mskblob.Open(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	var again []mskblob.Item
+	for _, it := range src.Items() {
+		again = append(again, mskblob.Item{URL: it.URL, Key: it.Key, Filename: it.Filename, RestType: it.RestType, Content: src.Reader(&it)})
+	}
+	h := src.Header()
+	rebuilt := filepath.Join(dir, "rebuilt.blob")
+	if _, err := mskblob.Write(rebuilt, again, mskblob.Options{ID: h.ID, NoCase: h.NoCase}); err != nil {
+		t.Fatal(err)
+	}
+
+	want, err := os.ReadFile(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(rebuilt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatal("a blob rebuilt from its own entries differs from the original")
+	}
+	b, err := mskblob.Open(rebuilt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if data, err := b.Bytes(b.GetByKey("/tpl/t")); err != nil || string(data) != "{{.X}}" {
+		t.Errorf("entry written from content = %q, %v", data, err)
+	}
+}
+
+// An item takes its bytes from one place: Src and Content together are refused,
+// before the output file is created.
+func TestWriteRejectsSrcAndContent(t *testing.T) {
+	dir := t.TempDir()
+	items := writeSources(t, dir, map[string][]byte{"a.txt": []byte("hello")})
+	items[0].Content = strings.NewReader("other")
+	out := filepath.Join(dir, "x.blob")
+	_, err := mskblob.Write(out, items, mskblob.Options{})
+	if err == nil || !strings.Contains(err.Error(), "both src and content") {
+		t.Fatalf("Write with src and content: got %v, want a both-src-and-content error", err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("a rejected Write created the output file (stat: %v)", err)
+	}
+}
+
+// The patch case end to end, from mskblob's side: an output whose entries come
+// from two different blobs — some from an older one, the rest from a second blob
+// holding only what changed — equals, byte for byte, the same output written from
+// files. Names and flags come from the target's description, never from where the
+// bytes sit: an entry served by url in the older blob comes back key-only.
+func TestWriteFromTwoBlobs(t *testing.T) {
+	dir := t.TempDir()
+	put := func(name, data string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	same, old, changed, added := put("same", "unchanged bytes"), put("old", "v1"), put("changed", "v2"), put("added", "brand new")
+
+	// The target, written straight from files: the reference to reproduce.
+	target := []mskblob.Item{
+		{Key: "/internal/same", Filename: "same", RestType: mskblob.HTMLTemplate, Src: same}, // a url in the older blob
+		{URL: "page.html", Key: "/page.html", Filename: "page.html", RestType: mskblob.Static, Src: changed},
+		{URL: "new.css", Filename: "new.css", RestType: mskblob.Static, Src: added},
+	}
+	opts := mskblob.Options{ID: "00000000-0000-4000-8000-0000000000b0"}
+	want := filepath.Join(dir, "want.blob")
+	if _, err := mskblob.Write(want, target, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	older := filepath.Join(dir, "older.blob")
+	if _, err := mskblob.Write(older, []mskblob.Item{
+		{URL: "same.txt", Filename: "same.txt", RestType: mskblob.Static, Src: same},
+		{URL: "page.html", Key: "/page.html", Filename: "page.html", RestType: mskblob.Static, Src: old},
+		{URL: "gone.txt", Filename: "gone.txt", RestType: mskblob.Static, Src: old}, // not in the target: ignored
+	}, mskblob.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	delta := filepath.Join(dir, "delta.blob")
+	if _, err := mskblob.Write(delta, []mskblob.Item{
+		{Key: "/1", Src: changed},
+		{Key: "/2", Src: added},
+	}, mskblob.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := mskblob.Open(older)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	c, err := mskblob.Open(delta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Located in the older blob by content: crc32 + size.
+	byContent := map[[2]uint64]*mskblob.Item{}
+	for _, it := range a.Items() {
+		byContent[[2]uint64{uint64(it.CRC32), it.Size}] = &it
+	}
+	from := func(b *mskblob.Blob, it *mskblob.Item) io.Reader {
+		if it == nil {
+			t.Fatal("source entry not found")
+		}
+		return b.Reader(it)
+	}
+	unchanged := []byte("unchanged bytes")
+	sameIt := byContent[[2]uint64{uint64(crc32.ChecksumIEEE(unchanged)), uint64(len(unchanged))}]
+	rebuilt := []mskblob.Item{
+		{URL: "new.css", Filename: "new.css", RestType: mskblob.Static, Content: from(c, c.GetByKey("/2"))},
+		{Key: "/internal/same", Filename: "same", RestType: mskblob.HTMLTemplate, Content: from(a, sameIt)},
+		{URL: "page.html", Key: "/page.html", Filename: "page.html", RestType: mskblob.Static, Content: from(c, c.GetByKey("/1"))},
+	}
+	got := filepath.Join(dir, "got.blob")
+	if _, err := mskblob.Write(got, rebuilt, opts); err != nil {
+		t.Fatal(err)
+	}
+	wb, err := os.ReadFile(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gb, err := os.ReadFile(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gb) != string(wb) {
+		t.Fatal("the blob composed from two blobs differs from the one written from files")
+	}
+}
+
+// trackReader records how it is used, to check what Write does with a Content.
+type trackReader struct {
+	r      io.Reader
+	reads  int
+	closed bool
+	err    error // returned instead of reading, when set
+}
+
+func (tr *trackReader) Read(p []byte) (int, error) {
+	tr.reads++
+	if tr.err != nil {
+		return 0, tr.err
+	}
+	return tr.r.Read(p)
+}
+
+func (tr *trackReader) Close() error {
+	tr.closed = true
+	return nil
+}
+
+func TestWriteContentEdges(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("never closed", func(t *testing.T) {
+		tr := &trackReader{r: strings.NewReader("x")}
+		if _, err := mskblob.Write(filepath.Join(dir, "c.blob"), []mskblob.Item{{URL: "x", RestType: mskblob.Static, Content: tr}}, mskblob.Options{}); err != nil {
+			t.Fatal(err)
+		}
+		if tr.closed {
+			t.Error("Write closed a Content it did not open")
+		}
+	})
+
+	t.Run("read error names the entry", func(t *testing.T) {
+		tr := &trackReader{err: errors.New("source broke")}
+		_, err := mskblob.Write(filepath.Join(dir, "e.blob"), []mskblob.Item{{Key: "/broken", Content: tr}}, mskblob.Options{})
+		if err == nil || !strings.Contains(err.Error(), "/broken") || !strings.Contains(err.Error(), "source broke") {
+			t.Fatalf("got %v, want an error naming /broken and wrapping the cause", err)
+		}
+	})
+
+	t.Run("invalid set reads nothing", func(t *testing.T) {
+		tr := &trackReader{r: strings.NewReader("x")}
+		_, err := mskblob.Write(filepath.Join(dir, "d.blob"), []mskblob.Item{
+			{URL: "dup", Content: tr},
+			{URL: "dup", Content: strings.NewReader("y")},
+		}, mskblob.Options{})
+		if err == nil {
+			t.Fatal("duplicate url accepted")
+		}
+		if tr.reads != 0 {
+			t.Errorf("a rejected Write read its Content (%d reads)", tr.reads)
+		}
+	})
+
+	t.Run("skip unchanged reads nothing", func(t *testing.T) {
+		p := filepath.Join(dir, "s.blob")
+		opts := mskblob.Options{ID: "pinned", SkipUnchanged: true}
+		if _, err := mskblob.Write(p, []mskblob.Item{{URL: "x", Content: strings.NewReader("x")}}, opts); err != nil {
+			t.Fatal(err)
+		}
+		tr := &trackReader{r: strings.NewReader("x")}
+		if _, err := mskblob.Write(p, []mskblob.Item{{URL: "x", Content: tr}}, opts); err != nil {
+			t.Fatal(err)
+		}
+		if tr.reads != 0 {
+			t.Errorf("a skipped Write read its Content (%d reads)", tr.reads)
+		}
+	})
+
+	t.Run("mixed with src, any declaration order", func(t *testing.T) {
+		files := writeSources(t, dir, map[string][]byte{"m/b": []byte("from file")})
+		items := []mskblob.Item{
+			{URL: "m/c", RestType: mskblob.Static, Content: strings.NewReader("third")},
+			files[0],
+			{URL: "m/a", RestType: mskblob.Static, Content: strings.NewReader("first")},
+		}
+		p := filepath.Join(dir, "m.blob")
+		if _, err := mskblob.Write(p, items, mskblob.Options{}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := mskblob.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		for url, want := range map[string]string{"m/a": "first", "m/b": "from file", "m/c": "third"} {
+			it := b.GetByURL(url)
+			if it == nil {
+				t.Fatalf("%s missing", url)
+			}
+			data, err := b.Bytes(it)
+			if err != nil || string(data) != want || it.CRC32 != crc32.ChecksumIEEE([]byte(want)) {
+				t.Errorf("%s = %q (crc %#x), %v; want %q", url, data, it.CRC32, err, want)
+			}
+		}
+	})
+
+	t.Run("large stream", func(t *testing.T) {
+		big := make([]byte, 3<<20+7) // past any copy buffer, odd length
+		for i := range big {
+			big[i] = byte(i * 31)
+		}
+		p := filepath.Join(dir, "big.blob")
+		if _, err := mskblob.Write(p, []mskblob.Item{
+			{URL: "big.bin", RestType: mskblob.Static, Content: strings.NewReader(string(big))},
+			{URL: "z.txt", RestType: mskblob.Static, Content: strings.NewReader("after")},
+		}, mskblob.Options{}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := mskblob.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		it := b.GetByURL("big.bin")
+		data, err := b.Bytes(it)
+		if err != nil || string(data) != string(big) || it.CRC32 != crc32.ChecksumIEEE(big) {
+			t.Fatalf("large entry corrupted (size %d, err %v)", it.Size, err)
+		}
+		if data, err := b.Bytes(b.GetByURL("z.txt")); err != nil || string(data) != "after" {
+			t.Errorf("entry after the large one = %q, %v", data, err)
+		}
+	})
+
+	t.Run("nested blob from content", func(t *testing.T) {
+		child := filepath.Join(dir, "child.blob")
+		if _, err := mskblob.Write(child, []mskblob.Item{{URL: "in.txt", RestType: mskblob.Static, Content: strings.NewReader("inside")}}, mskblob.Options{ID: "child-id"}); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "parent.blob")
+		_, err = mskblob.Write(p, []mskblob.Item{{Key: "/child", RestType: mskblob.Mskblob | mskblob.Nomux, Content: f}}, mskblob.Options{})
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := mskblob.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		sub, err := b.LoadBlob("/child", "child-id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if data, err := sub.Bytes(sub.GetByURL("in.txt")); err != nil || string(data) != "inside" {
+			t.Errorf("nested entry = %q, %v", data, err)
+		}
+	})
+
+	t.Run("not in the manifest json", func(t *testing.T) {
+		j, err := json.Marshal(mskblob.Item{URL: "x", Content: strings.NewReader("secret")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(strings.ToLower(string(j)), "content") || strings.Contains(string(j), "secret") {
+			t.Errorf("Content leaked into the JSON: %s", j)
+		}
+	})
 }

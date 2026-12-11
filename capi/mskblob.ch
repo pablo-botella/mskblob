@@ -12,6 +12,7 @@
 #define MSKBLOB_ITEM_OFFSET    5
 #define MSKBLOB_ITEM_CRC32     6
 #define MSKBLOB_ITEM_RESTYPE   7
+#define MSKBLOB_ITEM_MIME      8   /* "" when the entry declares none */
 
 /* Positions in the header array, as returned by MskBlobHeader. */
 #define MSKBLOB_HDR_ID         1
@@ -29,6 +30,7 @@
 #define MSKBLOB_NOMUX          0x0010
 #define MSKBLOB_MSKBLOB        0x0100
 #define MSKBLOB_AUTO           0x0200
+#define MSKBLOB_PATCH          0x0400
 
 /* Error codes (MskBlobError). */
 #define MSKBLOB_OK             0

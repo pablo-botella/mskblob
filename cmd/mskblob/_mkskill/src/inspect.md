@@ -15,3 +15,5 @@ mskblob list -blob img.blob -json      # JSON to stdout (redirect with > if you 
 mskblob list -blob img.blob -json -o out.json   # JSON written to a file
 ```
 
+When some entry declares its own `Content-Type`, the table gains a `MIME` column and the JSON a `"mime"` field on those entries; a blob that declares none lists as it always did. Likewise the table gains a `KEY` column, right after `URL`, when some entry has a key, so entries reached only by key are not listed nameless.
+

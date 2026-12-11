@@ -9,6 +9,7 @@ mkskill:
 - [Concepts](#concepts)
 - [Quick start](#quick-start)
 - [Go API](#go-api)
+- [Patches](#patches)
 - [CLI](#cli)
 - [Manifest format](#manifest-format)
 - [Binary format](#binary-format)

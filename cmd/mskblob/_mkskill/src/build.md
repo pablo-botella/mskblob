@@ -5,7 +5,11 @@ mkskill:
 
 ## Build a blob
 
-`create` reads a manifest and packs the bytes. The manifest may be a JSON object `{id?, nocase?, items:[{url, src, [key], [filename], [restype]}]}`, a bare `[ … ]` items array, or a text list of `"<url>\t<src>"` lines.
+`create` reads a manifest and packs the bytes. The manifest may be a JSON object `{id?, nocase?, items:[{url, src, [key], [filename], [restype], [mime]}]}`, a bare `[ … ]` items array, or a text list of `"<url>\t<src>"` lines.
+
+An item may declare the `Content-Type` it is served with — `{"url": "about", "src": "about.html", "mime": "text/html; charset=utf-8"}`. It is optional: without it nothing is stored and the type comes from the url's extension, so declare it only where the extension is missing or gives the wrong type.
+
+`manifest -mime <file>` fills it in while scanning, from a JSON list of rules — `[{"mask": "*.woff2", "mime": "font/woff2"}, {"mask": "LICENSE", "mime": "text/plain; charset=utf-8"}]`. Each mask is a glob on the file name; the first that matches wins, and a file none matches gets no `mime`. The rules only assign types: which files are scanned is still `-include` / `-exclude`.
 
 ```
 mskblob manifest -dir ./assets -include "*.png,*.jpg" -recurse -base ./assets -o img.json
