@@ -16,7 +16,9 @@ err = mskpatch.Apply(oldA, patchC, outB)                       // rebuilds B byt
 - A patch is an **ordinary blob**: data entries (`mskpatch-data-N`, key-only) plus one
   control entry at `mskpatch.ControlKey` (`mskpatch-cacfe40a-c8f3-4b29-801a-1cad04fc43bb`),
   flagged `mskblobpatch,nomux`, holding JSON: guid + sha256 of A and of B, B's
-  `nocase`, and every entry of B with its exact restype.
+  `nocase`, B's date (`time`, Unix seconds, absent when B has none) and every entry
+  of B with its exact restype. Two blobs that differ only in their date give a patch
+  with the control alone.
 - **Matching is by content** (crc32 + size): an entry A already has travels as a
   reference even if its url/key/flags/mime changed; names, flags and mime always come from B.
   Anything else travels **whole** — one byte changed means the whole entry, nested

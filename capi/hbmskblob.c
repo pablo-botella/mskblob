@@ -4,6 +4,11 @@
  * together with mskblob.c, see hbmskblob.hbp.
  *
  *   hBlob := MskBlobOpen( cPath )                  --> blob handle, or NIL
+ *   hBlob := MskBlobOpenReader( bRead, nSize )     --> handle over a blob read through a codeblock, or NIL
+ *                                                  bRead is { | nOffset, nLen | cBytes }: it returns
+ *                                                  exactly nLen bytes from nOffset of the blob, whose
+ *                                                  total size is nSize; anything else is a read error.
+ *                                                  Called twice to open (header, index), then on demand.
  *   hBlob := MskBlobOpenNested( hBlob, aItem )     --> handle over a nested entry, or NIL
  *                                                  (an independent copy: the parent and the
  *                                                   child can be closed in any order)
@@ -11,7 +16,9 @@
  *   MskBlobError( hBlob )                          --> last error code of that handle (0 = ok)
  *   MskBlobErrorStr( nError )                      --> text
  *
- *   aHdr  := MskBlobHeader( hBlob )                --> { id, version, count, nocase, dataCRC, dataSize }
+ *   aHdr  := MskBlobHeader( hBlob )                --> { id, version, count, nocase, dataCRC, dataSize, time }
+ *                                                  (time: the blob's date in Unix seconds, UTC;
+ *                                                   0 when it carries none)
  *
  *   aItem := MskBlobFindFirst( hBlob, [cPattern] ) --> item array, or NIL (nothing matches)
  *   aItem := MskBlobFindNext( hBlob )              --> next item, or NIL (no more)
@@ -34,6 +41,7 @@
 #include "hbapi.h"
 #include "hbapiitm.h"
 #include "hbapierr.h"
+#include "hbvm.h"
 
 #include "mskblob.h"
 
@@ -42,10 +50,12 @@
 
 /* The handle: the reader, one find walk and the last error. A nested
  * handle also owns a copy of its bytes (owned), so it never depends on
- * the parent mapping staying open. */
+ * the parent mapping staying open. One opened with MskBlobOpenReader holds
+ * the codeblock its bytes come from (block). */
 typedef struct {
     mskblob     *blob;
     void        *owned;
+    PHB_ITEM     block;
     mskblob_find find;
     int          finding;
     int          error;
@@ -61,6 +71,10 @@ static void close_handle(hb_mskblob *h)
     if (h->owned) {
         free(h->owned);
         h->owned = NULL;
+    }
+    if (h->block) {
+        hb_itemRelease(h->block);
+        h->block = NULL;
     }
 }
 
@@ -159,6 +173,50 @@ HB_FUNC(MSKBLOBOPEN)
         hb_ret();
 }
 
+/* block_read is the read function of a handle opened with MskBlobOpenReader:
+ * it evaluates the codeblock with the offset and the length, and takes the
+ * string it returns when that is exactly the length asked for. */
+static int block_read(void *ctx, uint64_t off, void *buf, size_t len)
+{
+    hb_mskblob *h = (hb_mskblob *)ctx;
+    PHB_ITEM pOff, pLen, pRes;
+    int rc = MSKBLOB_E_IO;
+    if (!h->block)
+        return MSKBLOB_E_IO;
+    pOff = hb_itemPutNInt(NULL, (HB_MAXINT)off);
+    pLen = hb_itemPutNInt(NULL, (HB_MAXINT)len);
+    pRes = hb_vmEvalBlockV(h->block, 2, pOff, pLen);
+    if (pRes && HB_IS_STRING(pRes) && hb_itemGetCLen(pRes) == (HB_SIZE)len) {
+        memcpy(buf, hb_itemGetCPtr(pRes), len);
+        rc = MSKBLOB_OK;
+    }
+    hb_itemRelease(pOff);
+    hb_itemRelease(pLen);
+    return rc;
+}
+
+HB_FUNC(MSKBLOBOPENREADER)
+{
+    PHB_ITEM block = hb_param(1, HB_IT_EVALITEM);
+    HB_MAXINT size = hb_parnint(2);
+    hb_mskblob *h;
+    if (!block || !HB_ISNUM(2) || size < 0) {
+        hb_errRT_BASE(EG_ARG, 3012, NULL, HB_ERR_FUNCNAME, HB_ERR_ARGS_BASEPARAMS);
+        return;
+    }
+    /* The handle comes first: it is what the read function is called with. */
+    h = (hb_mskblob *)hb_gcAllocate(sizeof(hb_mskblob), &s_gcMskblob);
+    memset(h, 0, sizeof(*h));
+    h->block = hb_itemNew(block);
+    if (mskblob_open_reader(block_read, h, (uint64_t)size, &h->blob) == MSKBLOB_OK)
+        hb_retptrGC(h);
+    else {
+        close_handle(h);
+        hb_gcFree(h);
+        hb_ret();
+    }
+}
+
 /* The nested blob is parsed over a verified copy of its bytes, not over
  * the parent mapping: the child handle stays valid whatever happens to
  * the parent, so the garbage collector can release either one first. */
@@ -221,13 +279,14 @@ HB_FUNC(MSKBLOBHEADER)
     if (!h)
         return;
     hdr = mskblob_hdr(h->blob);
-    a = hb_itemArrayNew(6);
+    a = hb_itemArrayNew(7);
     hb_arraySetC(a, 1, hdr->id);
     hb_arraySetNI(a, 2, hdr->version);
     hb_arraySetNInt(a, 3, (HB_MAXINT)hdr->count);
     hb_arraySetL(a, 4, hdr->nocase != 0);
     hb_arraySetNInt(a, 5, (HB_MAXINT)hdr->data_crc32);
     hb_arraySetNInt(a, 6, (HB_MAXINT)hdr->data_size);
+    hb_arraySetNInt(a, 7, (HB_MAXINT)hdr->time);
     hb_itemReturnRelease(a);
 }
 

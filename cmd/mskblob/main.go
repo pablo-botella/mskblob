@@ -21,6 +21,7 @@
 //     a file, or the one a blob carries inside.
 //   - diff                   Write the patch that turns one blob into another.
 //   - patch                  Rebuild a blob from an older one plus a patch.
+//   - upload                 Store a blob file in an S3-compatible store.
 //   - generate-claude-skill  Generate the Claude Code SKILL.md from the ai/ sources.
 //   - generate-agent-docs    Generate the agent-agnostic AGENTS.md (Cursor, Aider, etc.).
 //
@@ -29,17 +30,24 @@
 // Every option is a named flag, so argument order never matters; a command run with
 // no flags prints its own help.
 //
-//	info      -blob <file> [-short]
-//	list      -blob <file> [-md | -json] [-o f]
+//	info      -blob <file|s3://id/key> [-short]
+//	list      -blob <file|s3://id/key> [-md | -json] [-o f]
 //	manifest  -dir <dir> [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
-//	create    -manifest <f> -out <blob> [-dir srcdir] [-id guid] [-base d] [-nocase] [-strict] [-skip-unchanged]
+//	create    -manifest <f> -out <blob> [-dir srcdir] [-id guid] [-time t] [-base d] [-nocase] [-strict] [-skip-unchanged] [-credentials f]
+//	create    -jobs <file> [-force] [-parallel n] [-credentials f]
 //	dump      -blob <file> -baseout <dir> [-manifest f]   (full extraction)
 //	dump      -blob <file> -file <key> (-baseout d | -out f | -stdout)   (one entry)
 //	serve     -config <file> | -auto <blob>
 //	diff      -from <old.blob> -to <new.blob> -out <patch.blob> [-id guid]
 //	patch     -from <old.blob> -diff <patch.blob> -out <new.blob>
+//	upload    -blob <file> -out <s3://id/key> [-credentials f]
 //	generate-claude-skill [-dst f] [-global] [-force]
 //	generate-agent-docs   [-dst f] [-force]
+//
+// info, list, dump and serve also read a blob from an S3-compatible store, named
+// s3://id/key, and create and upload write one there. The id is a profile of a JSON
+// credentials file (-credentials, or MSKBLOB_CREDENTIALS) that says which store and
+// bucket it stands for and where its keys are; never the command line itself.
 //
 // # Notes
 //
@@ -57,14 +65,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"html/template"
 	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"runtime/debug"
@@ -123,6 +134,8 @@ func main() {
 		err = cmdDiff(os.Args[2:])
 	case "patch":
 		err = cmdPatch(os.Args[2:])
+	case "upload":
+		err = cmdUpload(os.Args[2:])
 	case "version":
 		// two truths, both printed when both exist: the embed says which
 		// release this claims to be (from the config's version-spec); the
@@ -270,6 +283,9 @@ func renderMarkdown(h mskblob.Header, items []mskblob.Item) string {
 	fmt.Fprintf(&sb, "- version: %d\n", h.Version)
 	fmt.Fprintf(&sb, "- entries: %d\n", h.Count)
 	fmt.Fprintf(&sb, "- nocase: %v\n", h.NoCase)
+	if !h.Time.IsZero() { // only a blob that carries a date shows one
+		fmt.Fprintf(&sb, "- time: %s\n", h.Time.Format(time.RFC3339))
+	}
 	fmt.Fprintf(&sb, "- dataCRC: %#08x\n", h.DataCRC32)
 	fmt.Fprintf(&sb, "- data: %d bytes\n\n", h.DataSize)
 	sb.WriteString("## items\n\n")
@@ -280,20 +296,23 @@ func renderMarkdown(h mskblob.Header, items []mskblob.Item) string {
 func cmdInfo(args []string) error {
 	if len(args) == 0 {
 		fmt.Println("usage: mskblob info -blob <file.blob> [-short]\n\n" +
-			"Prints the blob header: id, version, entries, nocase, data CRC and data size.\n" +
-			"-short prints a one-line summary.")
+			"Prints the blob header: id, version, entries, nocase, data CRC and data size,\n" +
+			"and the blob's time when it carries one.\n" +
+			"-short prints a one-line summary.\n\n" +
+			remoteHelp)
 		return nil
 	}
 	fs := flag.NewFlagSet("info", flag.ContinueOnError)
 	blob := fs.String("blob", "", "the .blob file to read")
 	short := fs.Bool("short", false, "one-line summary: id, entries, data size")
+	remote := remoteFlags(fs)
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *blob == "" {
 		return missingFlag("info", "-blob <file.blob>")
 	}
-	h, err := mskblob.ReadHeader(*blob)
+	h, err := readHeader(*blob, *remote)
 	if err != nil {
 		return fmt.Errorf("info: cannot read blob %q: %w", *blob, err)
 	}
@@ -306,6 +325,9 @@ func cmdInfo(args []string) error {
 	fmt.Printf("id:      %s\n", h.ID)
 	fmt.Printf("entries: %d\n", h.Count)
 	fmt.Printf("nocase:  %v\n", h.NoCase)
+	if !h.Time.IsZero() {
+		fmt.Printf("time:    %s\n", h.Time.Format(time.RFC3339))
+	}
 	fmt.Printf("dataCRC: %#08x\n", h.DataCRC32)
 	fmt.Printf("data:    %d bytes\n", h.DataSize)
 	return nil
@@ -317,7 +339,8 @@ func cmdListing(args []string) error {
 	if len(args) == 0 {
 		fmt.Println("usage: mskblob list -blob <file.blob> [-md | -json] [-o file]\n\n" +
 			"Prints the blob header plus its entries. Format is markdown (default) or JSON\n" +
-			"with -json; -o writes to that file instead of stdout (as `manifest -o` does).")
+			"with -json; -o writes to that file instead of stdout (as `manifest -o` does).\n\n" +
+			remoteHelp)
 		return nil
 	}
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
@@ -325,6 +348,7 @@ func cmdListing(args []string) error {
 	out := fs.String("o", "", "write output to this file instead of stdout")
 	asJSON := fs.Bool("json", false, "emit JSON instead of the markdown table")
 	asMD := fs.Bool("md", false, "emit the markdown table (the default; explicit for clarity)")
+	remote := remoteFlags(fs)
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -334,7 +358,7 @@ func cmdListing(args []string) error {
 	if *asJSON && *asMD {
 		return fmt.Errorf("list: -md and -json are mutually exclusive")
 	}
-	b, err := mskblob.Open(*blob)
+	b, err := openBlob(*blob, *remote)
 	if err != nil {
 		return fmt.Errorf("list: cannot open blob %q: %w", *blob, err)
 	}
@@ -480,16 +504,38 @@ func applyMimeRules(items []mskblob.Item, rules []mimeRule, nocase bool) {
 
 func cmdCreate(args []string) error {
 	if len(args) == 0 {
-		fmt.Println("usage: mskblob create -manifest <file> -out <out.blob> [-dir srcdir] [-id guid] [-base dir] [-nocase] [-skip-unchanged]\n\n" +
-			"Builds a blob from a manifest: a JSON {id?, nocase?, items:[{url, src, [key], [filename], [restype]}]},\n" +
+		fmt.Println("usage: mskblob create -manifest <file> -out <out.blob|s3://id/key> [-dir srcdir] [-id guid] [-time t] [-base dir]\n" +
+			"                      [-nocase] [-strict] [-skip-unchanged] [-parallel n] [-credentials file]\n" +
+			"       mskblob create -jobs <file> [-force] [-parallel n] [-credentials file]\n\n" +
+			"Builds a blob from a manifest: a JSON {id?, nocase?, time?, items:[{url, src, [key], [filename], [restype], [mime]}]},\n" +
 			"a bare [..] items array, or a text list of \"<url>\\t<src>\" lines. Relative src paths resolve\n" +
 			"against -base (default: the manifest's dir). -dir supplies the source files for items that have\n" +
 			"no src (e.g. a manifest from `list -json`): each src becomes <dir>/<url>. The guid is the\n" +
 			"manifest's id, else -id, else fresh. With -skip-unchanged the build is a no-op (no source file\n" +
-			"is read) when the output already exists with the pinned id.")
+			"is read) when the output already exists with the pinned id.\n" +
+			"The blob carries a date only when one is given: -time, else the manifest's \"time\". It is\n" +
+			"RFC 3339 (2006-01-02T15:04:05Z), stored to the second; -time now takes the clock. With\n" +
+			"neither, the blob has no date — the same manifest then always gives the same bytes.\n\n" +
+			"-out may also be s3://id/key: the blob goes to the store as it is made, in parts, with no\n" +
+			"file in between; the store shows it whole or not at all. Its parts go 16 at once: -parallel\n" +
+			"says another number, 1 to 32, each one taking 16 MiB of memory more.\n\n" +
+			"create -jobs <file> packs whole folders instead, each into its own blob, one after another:\n" +
+			"  {\"credentials\": \"creds.json\", \"nocase\": true, \"recurse\": true, \"log\": \"jobs.csv\",\n" +
+			"   \"jobs\": [{\"folder\": \"data/2401\", \"out\": \"s3://id/2401.blob\"}]}\n" +
+			"Every file of the folder goes in, under its name; folders inside it do not. \"nocase\" (optional)\n" +
+			"makes the blobs case-insensitive, \"recurse\" packs the folders inside too, \"parallel\" is\n" +
+			"-parallel said in the file, and \"log\" names a file that gets a line per job (files, bytes,\n" +
+			"times, speed) to count with. \"resume\" names a file that remembers the uploads that were cut,\n" +
+			"so that the next run goes on with them and sends only the parts the store lacks; until then\n" +
+			"those parts stay in the store. It remembers the blobs that were finished too, and the next\n" +
+			"run leaves alone those still there with the id they were given: -force makes them again.\n" +
+			"A job that fails\n" +
+			"does not stop the rest, and the ones that failed are listed at the end. The folders are only read.\n\n" +
+			remoteHelp)
 		return nil
 	}
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
+	when := fs.String("time", "", "the blob's date, RFC 3339 (2006-01-02T15:04:05Z) or \"now\" (overrides the manifest's time; default: none)")
 	manifest := fs.String("manifest", "", "manifest to build from (JSON or text list)")
 	outBlob := fs.String("out", "", "output .blob file to write")
 	dir := fs.String("dir", "", "source dir: fill each item's src as <dir>/<url> when the manifest has none")
@@ -497,15 +543,36 @@ func cmdCreate(args []string) error {
 	base := fs.String("base", "", "resolve relative src paths against this dir (default: the manifest's dir)")
 	nocase := fs.Bool("nocase", false, "force the blob case-insensitive (overrides the manifest's nocase)")
 	strict := fs.Bool("strict", false, "fail (instead of warn) if the rebuilt data CRC differs from the manifest's dataCRC32")
+	jobs := fs.String("jobs", "", "JSON file of folders to pack, each into its own blob: see the help")
+	force := fs.Bool("force", false, "with -jobs and a \"resume\" file: make again the blobs a run before this one already made")
 	skipUnchanged := fs.Bool("skip-unchanged", false, "skip the whole build (don't read or pack any source file) when the output blob already exists with the pinned id; requires a pinned id (-id or the manifest's id)")
+	remote := remoteFlags(fs)
+	parallelFlag(fs, remote)
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if _, err := remote.sending(); err != nil {
+		return fmt.Errorf("create: %w", err)
+	}
+	if *jobs != "" {
+		if *manifest != "" || *outBlob != "" {
+			return errors.New("create: -jobs takes the folders and the outputs from its file: give it without -manifest and -out")
+		}
+		return runJobs(*jobs, *remote, *force)
+	}
+	if *force {
+		return errors.New("create: -force is for -jobs, whose blobs may be left alone when already made: -manifest always makes its blob")
 	}
 	if *manifest == "" {
 		return missingFlag("create", "-manifest <file>")
 	}
 	if *outBlob == "" {
 		return missingFlag("create", "-out <out.blob>")
+	}
+	if isRemote(*outBlob) { // before building anything
+		if _, _, _, err := locate(*outBlob, *remote); err != nil {
+			return fmt.Errorf("create: %w", err)
+		}
 	}
 	m, err := readManifest(*manifest, *base, *dir)
 	if err != nil {
@@ -518,6 +585,12 @@ func cmdCreate(args []string) error {
 	if wantID == "" {
 		wantID = m.ID
 	}
+	wantTime := m.Time // the manifest's, unless -time forces another
+	if *when != "" {
+		if wantTime, err = parseTimeFlag(*when); err != nil {
+			return fmt.Errorf("create: %w", err)
+		}
+	}
 	// -skip-unchanged delegates to mskblob.Write (Options.SkipUnchanged): with a pinned
 	// id, an output blob already carrying that id holds the same bytes by contract, so the
 	// pack is skipped and no source file is read. Without a pinned id there is no stable id
@@ -527,12 +600,62 @@ func cmdCreate(args []string) error {
 	if *skipUnchanged {
 		if wantID == "" {
 			fmt.Fprintln(os.Stderr, "warning: -skip-unchanged needs a pinned id (-id or the manifest's id); building normally")
+		} else if isRemote(*outBlob) {
+			id, err := remoteID(*outBlob, *remote)
+			if err != nil {
+				return fmt.Errorf("create: -skip-unchanged cannot tell what %q holds: %w", *outBlob, err)
+			}
+			if id == wantID {
+				fmt.Printf("skipped %s: already at id %s — %s\n", *outBlob, id, took(started))
+				return nil
+			}
 		} else if h, herr := mskblob.ReadHeader(*outBlob); herr == nil && h.ID == wantID {
 			willSkip = true
 		}
 	}
+	// When an id is pinned the blob claims a stable identity, so the content should
+	// be verifiable. A recorded data CRC that the rebuild doesn't match — or no CRC
+	// at all to check against — is a warning (or an error with -strict). With an
+	// auto-generated id every build is a new identity, so there is nothing to check.
 	expectedCRC := m.DataCRC32 // from the manifest, if it carried one (e.g. list -json)
-	gotID, err := mskblob.Write(*outBlob, m.Items, mskblob.Options{ID: wantID, NoCase: m.NoCase || *nocase, SkipUnchanged: *skipUnchanged})
+	verify := func(gotID string, crc uint32, where string) error {
+		if wantID == "" {
+			return nil
+		}
+		var msg string
+		if expectedCRC == 0 {
+			msg = fmt.Sprintf("id %q is pinned but the manifest has no dataCRC32 — the content can't be verified to match this id", gotID)
+		} else if crc != expectedCRC {
+			msg = fmt.Sprintf("data CRC changed: manifest recorded 0x%08X, rebuilt blob is 0x%08X — same id %q but the content differs", expectedCRC, crc, gotID)
+		}
+		if msg != "" {
+			if *strict {
+				return fmt.Errorf("create: %s (%s)", msg, where)
+			}
+			fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+		}
+		return nil
+	}
+	opts := mskblob.Options{ID: wantID, NoCase: m.NoCase || *nocase, SkipUnchanged: *skipUnchanged, Time: wantTime}
+	// A blob for a store goes there as it is made, with no file in between; the
+	// store keeps what it had unless everything, -strict included, goes well.
+	if isRemote(*outBlob) {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		h, _, err := storeBlob(ctx, *outBlob, *remote, m.Items, opts, func(h mskblob.Header) error {
+			return verify(h.ID, h.DataCRC32, "nothing was uploaded")
+		})
+		if err != nil {
+			var refused strictError
+			if errors.As(err, &refused) {
+				return refused.error
+			}
+			return fmt.Errorf("create: writing blob %q: %w", *outBlob, err)
+		}
+		fmt.Printf("created %s with %d items (id %s, nocase %v) in %s\n", *outBlob, len(m.Items), h.ID, opts.NoCase, took(started))
+		return nil
+	}
+	gotID, err := mskblob.Write(*outBlob, m.Items, opts)
 	if err != nil {
 		return fmt.Errorf("create: writing blob %q: %w", *outBlob, err)
 	}
@@ -540,26 +663,28 @@ func cmdCreate(args []string) error {
 		fmt.Printf("skipped %s: already at id %s — %s\n", *outBlob, gotID, took(started))
 		return nil
 	}
-	// When an id is pinned the blob claims a stable identity, so the content should
-	// be verifiable. A recorded data CRC that the rebuild doesn't match — or no CRC
-	// at all to check against — is a warning (or an error with -strict). With an
-	// auto-generated id every build is a new identity, so there is nothing to check.
-	if wantID != "" {
-		var msg string
-		if expectedCRC == 0 {
-			msg = fmt.Sprintf("id %q is pinned but the manifest has no dataCRC32 — the content can't be verified to match this id", gotID)
-		} else if h, herr := mskblob.ReadHeader(*outBlob); herr == nil && h.DataCRC32 != expectedCRC {
-			msg = fmt.Sprintf("data CRC changed: manifest recorded 0x%08X, rebuilt blob is 0x%08X — same id %q but the content differs", expectedCRC, h.DataCRC32, gotID)
-		}
-		if msg != "" {
-			if *strict {
-				return fmt.Errorf("create: %s (blob written to %s)", msg, *outBlob)
-			}
-			fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
-		}
+	crc := expectedCRC // a header that cannot be read is not a CRC that changed
+	if h, herr := mskblob.ReadHeader(*outBlob); herr == nil {
+		crc = h.DataCRC32
 	}
-	fmt.Printf("created %s with %d items (id %s, nocase %v) in %s\n", *outBlob, len(m.Items), gotID, m.NoCase || *nocase, took(started))
+	if err := verify(gotID, crc, "blob written to "+*outBlob); err != nil {
+		return err
+	}
+	fmt.Printf("created %s with %d items (id %s, nocase %v) in %s\n", *outBlob, len(m.Items), gotID, opts.NoCase, took(started))
 	return nil
+}
+
+// parseTimeFlag reads create's -time: an RFC 3339 date, or "now" for the clock.
+// Either way it comes back in UTC and to the second, which is what a blob stores.
+func parseTimeFlag(s string) (time.Time, error) {
+	if strings.EqualFold(s, "now") {
+		return time.Now().UTC().Truncate(time.Second), nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("-time %q is neither RFC 3339 (like 2006-01-02T15:04:05Z) nor \"now\"", s)
+	}
+	return t.UTC().Truncate(time.Second), nil
 }
 
 func cmdDiff(args []string) error {
@@ -588,6 +713,11 @@ func cmdDiff(args []string) error {
 	}
 	if *out == "" {
 		return missingFlag("diff", "-out <patch.blob>")
+	}
+	for _, f := range [][2]string{{"-from", *from}, {"-to", *to}, {"-out", *out}} {
+		if err := localOnly("diff", f[0], f[1]); err != nil {
+			return err
+		}
 	}
 	gotID, err := mskpatch.Diff(*from, *to, *out, mskpatch.Options{ID: *id})
 	if err != nil {
@@ -620,6 +750,11 @@ func cmdPatch(args []string) error {
 	}
 	if *out == "" {
 		return missingFlag("patch", "-out <new.blob>")
+	}
+	for _, f := range [][2]string{{"-from", *from}, {"-diff", *diff}, {"-out", *out}} {
+		if err := localOnly("patch", f[0], f[1]); err != nil {
+			return err
+		}
 	}
 	if err := mskpatch.Apply(*from, *diff, *out); err != nil {
 		return fmt.Errorf("patch: %w", err)
@@ -770,7 +905,8 @@ func cmdDump(args []string) error {
 			"Full mode extracts every entry under -baseout (and, with -manifest <file>, the\n" +
 			"round-trippable manifest). Single mode (-file <key>) extracts just the entry with\n" +
 			"that key, to exactly one destination: -baseout <dir> (kept at its subpath),\n" +
-			"-out <file> (a path, or a dir if it ends in a separator), or -stdout.")
+			"-out <file> (a path, or a dir if it ends in a separator), or -stdout.\n\n" +
+			remoteHelp)
 		return nil
 	}
 	fs := flag.NewFlagSet("dump", flag.ContinueOnError)
@@ -780,13 +916,14 @@ func cmdDump(args []string) error {
 	file := fs.String("file", "", "single-entry mode: extract only the entry with this key")
 	outFile := fs.String("out", "", "single-entry mode: write that entry's bytes to this file")
 	toStdout := fs.Bool("stdout", false, "single-entry mode: write that entry's bytes to stdout")
+	remote := remoteFlags(fs)
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *blob == "" {
 		return missingFlag("dump", "-blob <file.blob>")
 	}
-	b, err := mskblob.Open(*blob)
+	b, err := openBlob(*blob, *remote)
 	if err != nil {
 		return fmt.Errorf("dump: cannot open blob %q: %w", *blob, err)
 	}
@@ -911,6 +1048,8 @@ type serveConfig struct {
 	Vars    map[string]any `json:"vars"`    // global template variables
 	Headers []headerKV     `json:"headers"` // extra headers added to every response
 	Blobs   []blobMount    `json:"blobs"`
+
+	credentials string // -credentials: where the ids of s3:// mounts are looked up; not part of the JSON
 }
 
 // tlsConfig turns HTTPS on. Where cert and key point depends on who loaded the
@@ -931,7 +1070,7 @@ type headerKV struct {
 }
 
 type blobMount struct {
-	File         string         `json:"file"`          // empty only inside a blob (serve -auto): that same blob
+	File         string         `json:"file"`          // a path or s3://id/key; empty only inside a blob (serve -auto): that same blob
 	InternalPath []string       `json:"internal_path"` // optional: keys to descend through, one nested blob each; empty = the file itself
 	Base         string         `json:"base"`
 	ID           string         `json:"id"`      // optional: verified on load, against the blob finally mounted
@@ -942,6 +1081,10 @@ type blobMount struct {
 	// declared: a mount that names neither serves exact matches only.
 	RemoveExtensions []string `json:"remove_extensions"` // "/about" or "/about/" also finds "about" + each of these, in order
 	DefaultDocument  []string `json:"default_document"`  // "/" or "/docs/" also finds each of these inside the folder, in order
+
+	// Send the blob's own date as Last-Modified with its static entries. Off
+	// unless declared, and nothing is sent for a blob that carries no date.
+	LastModified bool `json:"last_modified"`
 }
 
 // cmdServe runs the web server described by a JSON config: it mounts every blob
@@ -966,12 +1109,15 @@ func cmdServe(args []string) error {
 			`"remove_extensions":[".html"] answers "/about" with about.html. Off unless declared.` + "\n" +
 			`HTTPS: "tls":{"cert":..,"key":..} are paths on disk with -config, and keys of entries` + "\n" +
 			`under /mskblob/ flagged "auto,nomux" with -auto. An encrypted key (PKCS#8) takes its` + "\n" +
-			`password from "password_file" or the variable named by "password_env".`)
+			`password from "password_file" or the variable named by "password_env".` + "\n\n" +
+			`A "file" may be s3://id/key.` + "\n" +
+			remoteHelp)
 		return nil
 	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	config := fs.String("config", "", "JSON config file describing the server and blobs")
 	auto := fs.String("auto", "", "blob to serve from the configuration it carries inside")
+	remote := remoteFlags(fs)
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -989,7 +1135,7 @@ func cmdServe(args []string) error {
 		origin string        // what to call the configuration in a message
 	)
 	if *auto != "" {
-		b, err := mskblob.Open(*auto)
+		b, err := openServedBlob(*auto, *remote)
 		if err != nil {
 			return fmt.Errorf("serve: opening blob %q: %w", *auto, err)
 		}
@@ -1017,6 +1163,7 @@ func cmdServe(args []string) error {
 		return fmt.Errorf("serve: %s: %w", origin, err)
 	}
 
+	cfg.credentials = remote.credentials
 	mux, closeBlobs, err := mountBlobs(cfg, self, *auto)
 	if err != nil {
 		return err
@@ -1083,7 +1230,7 @@ func mountBlobs(cfg serveConfig, self *mskblob.Blob, selfName string) (*http.Ser
 			base = "/"
 		}
 		name := mountName(bm, selfName)
-		b, err := openMount(roots, bm, self)
+		b, err := openMount(roots, bm, self, cfg.credentials)
 		if err != nil {
 			closeAll()
 			return nil, nil, fmt.Errorf("serve: loading blob %s (mounted at %s): %w", name, base, err)
@@ -1095,6 +1242,11 @@ func mountBlobs(cfg serveConfig, self *mskblob.Blob, selfName string) (*http.Ser
 			return nil, nil, fmt.Errorf("serve: blob %s: %w", name, err)
 		}
 		vars := mergeVars(cfg.Vars, bm.Vars)
+		// The date of the blob finally mounted — a nested blob has its own.
+		lastMod := ""
+		if t := b.Header().Time; bm.LastModified && !t.IsZero() {
+			lastMod = t.Format(http.TimeFormat)
+		}
 		mw := func(w http.ResponseWriter, r *http.Request, it *mskblob.Item) int {
 			if it == nil {
 				return mskblob.DispatchAuto // unknown → 404
@@ -1113,6 +1265,11 @@ func mountBlobs(cfg serveConfig, self *mskblob.Blob, selfName string) (*http.Ser
 					return http.StatusInternalServerError
 				}
 				return mskblob.DispatchDone
+			}
+			// The handler serves with a Last-Modified it finds set; one from the
+			// config's headers is left alone, like the Content-Type.
+			if lastMod != "" && it.RestType&mskblob.Static != 0 && w.Header().Get("Last-Modified") == "" {
+				w.Header().Set("Last-Modified", lastMod)
 			}
 			return mskblob.DispatchAuto // static → streamed by the blob
 		}
@@ -1207,16 +1364,18 @@ func resolveURL(b *mskblob.Blob, rel string, exts, docs []string) string {
 // nested blob per element. The descent is explicit: nothing is mounted that the
 // config does not name. The id, when set, is checked against the blob finally
 // mounted, not against the file that contains it.
-func openMount(roots map[string]*mskblob.Blob, bm blobMount, self *mskblob.Blob) (*mskblob.Blob, error) {
+func openMount(roots map[string]*mskblob.Blob, bm blobMount, self *mskblob.Blob, credentials string) (*mskblob.Blob, error) {
 	b := self
 	if bm.File != "" {
 		rootKey := bm.File
-		if abs, err := filepath.Abs(bm.File); err == nil {
+		if isRemote(bm.File) {
+			// as it is: its id says which store
+		} else if abs, err := filepath.Abs(bm.File); err == nil {
 			rootKey = abs
 		}
 		if b = roots[rootKey]; b == nil {
 			var err error
-			if b, err = mskblob.Open(bm.File); err != nil {
+			if b, err = openServedBlob(bm.File, remoteAccess{credentials: credentials}); err != nil {
 				return nil, err
 			}
 			roots[rootKey] = b
@@ -1359,20 +1518,27 @@ Commands:
   info     -blob <file>                  [-short]
   list     -blob <file>                  [-md | -json] [-o f]
   manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
-  create   -manifest <f> -out <blob>     [-id guid] [-base d] [-nocase] [-skip-unchanged]
+  create   -manifest <f> -out <blob>     [-id guid] [-time t] [-base d] [-nocase] [-skip-unchanged] [-credentials f]
+  create   -jobs <file>                  [-force] [-parallel n] [-credentials f]   Pack folders, each into its own blob (see: mskblob create)
   dump     -blob <file> -baseout <dir>   [-manifest f]   (or: -file <key> -out f|-stdout)
   serve    -config <file> | -auto <blob>
   diff     -from <old> -to <new> -out <patch>  [-id guid]
   patch    -from <old> -diff <patch> -out <new>
+  upload   -blob <file> -out <s3://id/key>     [-parallel n] [-credentials f]
   version                                Print the version (embed + build info)
   %s
 
-One manifest shape ({id?, nocase?, items:[...]}) is used everywhere; on create the
+One manifest shape ({id?, nocase?, time?, items:[...]}) is used everywhere; on create the
 computed fields (size, crc32, offset) are ignored. list prints a markdown
 doc by default (-json for JSON); without -o it goes to stdout, -o f writes a file.
 
 A blob is not updatable in place: to change one, dump it, edit, and create anew.
-The guid is automatic unless you pass -id to create.
+The guid is automatic unless you pass -id to create. A blob carries a date only
+when create is given one (-time, or "time" in the manifest).
+
+info, list, dump and serve also read s3://id/key from an S3-compatible store, and
+create and upload write to it. The id is a profile of the JSON file given by
+-credentials <file> (or MSKBLOB_CREDENTIALS): it names the store and the bucket.
 `, strings.ReplaceAll(MkskillSpec.Usage(false), "\n", "\n  "))
 	os.Exit(1)
 }

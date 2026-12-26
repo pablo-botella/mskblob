@@ -10,14 +10,32 @@ mkskill:
 
 ```go
 func Write(path string, items []Item, opts Options) (id string, err error)
+func WriteTo(w Target, items []Item, opts Options) (Header, error) // to something that is not a file
+func HeadSize(items []Item) int64   // bytes before the data: what WriteTo writes last
 func NewID() (string, error)   // a random RFC-4122 v4 GUID
 
 type Options struct {
     ID            string // guid to stamp; a fresh v4 GUID is generated when empty
     NoCase        bool   // record the blob as case-insensitive (URL/Key lookups fold case)
     SkipUnchanged bool   // with a pinned ID, skip the write (no Src read) when path already holds that id
+    Time          time.Time // the blob's date; zero (the default) = it carries none
 }
+
+type Target interface { io.Writer; io.WriterAt } // an *os.File, an msks3.Writer
 ```
+
+`WriteTo` writes the same bytes `Write` does, to a `Target`: the data in order, each
+source read once, and then the header and the index at the beginning — the first
+`HeadSize(items)` bytes, which the target must still accept. It returns the header of
+what it wrote. `Write` and `WriteTo` refuse an index that would not fit in 4 GiB, the
+most the header can point past.
+
+`Time` dates the blob. It is **optional and never taken from the clock**: leave it
+zero and the blob has no date and is byte for byte what it always was, so the same
+items, id and options keep giving the same file. Given, it is stored in the header
+to the second, in UTC, and is part of the blob's bytes — another date is another
+file. It must be later than `1970-01-01T00:00:00Z`. A `Manifest` has the same field
+(`Manifest.Time`, `"time"` in JSON), which `Manifest.Write` passes on.
 
 ### Opening
 
@@ -26,18 +44,44 @@ func Open(path string) (*Blob, error)              // open + read index into mem
 func Load(path, expectID string) (*Blob, error)    // Open + verify GUID when expectID != ""
 func ReadHeader(path string) (Header, error)       // cheap: 128-byte header only
 
+func OpenReaderAt(r io.ReaderAt, size int64) (*Blob, error)                  // a blob that is not a local file
+func LoadReaderAt(r io.ReaderAt, size int64, expectID string) (*Blob, error) // + verify the GUID
+func ReadHeaderAt(r io.ReaderAt, size int64) (Header, error)                 // its header only, never the index
+
+
 type Header struct {
     Version   uint8
     ID        string
     Count     uint32
     DataCRC32 uint32
     DataSize  int64
+    NoCase    bool
+    Time      time.Time // the blob's date, UTC to the second; zero when it carries none
 }
 ```
 
 `ReadHeader` is the cheap path for cache checks: it reads only the 128-byte header
 (magic, version, count, data crc, and the GUID) without touching the index or
 data — enough to confirm a deployed file matches the program via its GUID.
+
+`OpenReaderAt` opens a blob from **wherever it lives** — memory, a database, an
+object store asked for byte ranges: `r` reads it and `size` is its length, which a
+reader cannot tell by itself. The result is an ordinary `*Blob` — lookups, `Bytes`,
+`Reader`, `Handler` with its ranges, nested blobs.
+
+```go
+b, err := mskblob.OpenReaderAt(bytes.NewReader(data), int64(len(data)))
+```
+
+- Opening makes **two reads**: the 128-byte header, then the whole index in one
+  piece. Nothing of the data is touched.
+- Each entry is then read on demand at its own offset: `Bytes` in one read,
+  `Reader` in as many as its consumer makes, and a range request asks only for its
+  part. Over a slow origin, buffering or reading ahead is `r`'s business.
+- `r` must be safe for concurrent use if the blob is — as it is when served.
+- **`r` stays yours**: `Close` does not close it. It does end the blob — later
+  reads, also on blobs nested in it, return `ErrClosed` — so `r` can be released
+  afterwards.
 
 ### Nested blobs
 
@@ -140,7 +184,60 @@ entries; a middleware sees every request (item `nil` if absent) and its return
 drives dispatch. A static entry goes out with the `Content-Type` it declares
 (`Item.Mime`), else with the one `MimeByExt` gives for its URL. To decide the type
 yourself, set `Content-Type` on the response in the middleware and return
-`DispatchAuto`: a header already set is left alone. An entry flagged `Nomux` is **not routed**: for the handler and for
+`DispatchAuto`: a header already set is left alone.
+
+`MimeByExt` is a fixed table, the same on every machine (the system's mime files and
+registry are not consulted), and ignores case:
+
+| extension | `Content-Type` |
+|---|---|
+| `.html` `.htm` | `text/html; charset=utf-8` |
+| `.css` | `text/css; charset=utf-8` |
+| `.js` `.mjs` | `application/javascript` |
+| `.json` `.map` | `application/json` |
+| `.webmanifest` | `application/manifest+json` |
+| `.xml` | `application/xml` |
+| `.txt` | `text/plain; charset=utf-8` |
+| `.md` | `text/markdown; charset=utf-8` |
+| `.csv` | `text/csv; charset=utf-8` |
+| `.ico` | `image/x-icon` |
+| `.png` | `image/png` |
+| `.jpg` `.jpeg` | `image/jpeg` |
+| `.svg` | `image/svg+xml` |
+| `.gif` | `image/gif` |
+| `.webp` | `image/webp` |
+| `.avif` | `image/avif` |
+| `.bmp` | `image/bmp` |
+| `.ttf` | `font/ttf` |
+| `.woff` | `font/woff` |
+| `.woff2` | `font/woff2` |
+| `.otf` | `font/otf` |
+| `.eot` | `application/vnd.ms-fontobject` |
+| `.mp3` | `audio/mpeg` |
+| `.wav` | `audio/wav` |
+| `.ogg` | `audio/ogg` |
+| `.mp4` | `video/mp4` |
+| `.webm` | `video/webm` |
+| `.pdf` | `application/pdf` |
+| `.wasm` | `application/wasm` |
+| `.zip` | `application/zip` |
+| anything else | `application/octet-stream` |
+
+Declare the mime of an entry for whatever the table cannot know: a name with no
+extension, an extension of your own, or a text that is not UTF-8.
+
+A static entry is served through `http.ServeContent`: streamed from the file, with
+`Content-Length`, `HEAD`, and **byte ranges** — `Range` → `206` (several ranges
+too), `If-Range`, `416` past the end — so media can seek and a download can resume.
+`ETag` is the entry's crc32 and answers `If-None-Match` with `304`. **`Last-Modified`
+is not sent** unless it is already set on the response, the same hook as the type:
+set it in the middleware — `w.Header().Set("Last-Modified",
+b.Header().Time.Format(http.TimeFormat))` for the blob's own date — and the handler
+serves with it and answers `If-Modified-Since`. It is left off by default because
+a response with `Last-Modified` and no `Cache-Control` lets a browser reuse it for
+a while without asking.
+
+An entry flagged `Nomux` is **not routed**: for the handler and for
 the middleware alike it counts as absent, and stays reachable by key. It is the **only** part touching `net/http`; everything else is
 router-agnostic, so you can also ignore `Handler` and build serving yourself from
 `GetByURL`/`Reader`.

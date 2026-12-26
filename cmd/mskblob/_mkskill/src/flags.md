@@ -11,6 +11,7 @@ mkskill:
 |---|---|---|
 | `-blob` | | Blob file to read (required) |
 | `-short` | | One-line summary instead of the full header |
+| `-credentials` | | For an `s3://id/key` blob, the file with the profile `id`: see [Blobs in an S3-compatible store](#blobs-in-an-s3-compatible-store) |
 
 `list`:
 
@@ -20,6 +21,7 @@ mkskill:
 | `-md` | (default) | Emit the markdown table |
 | `-json` | | Emit JSON `{id,…,items:[…]}` instead (mutually exclusive with `-md`) |
 | `-o` | stdout | Write to this file instead of stdout |
+| `-credentials` | | For an `s3://id/key` blob, the file with the profile `id`: see [Blobs in an S3-compatible store](#blobs-in-an-s3-compatible-store) |
 
 `manifest`:
 
@@ -38,14 +40,19 @@ mkskill:
 
 | Flag | Default | Description |
 |---|---|---|
-| `-manifest` | | Manifest to build from (required) |
-| `-out` | | Output `.blob` file (required) |
+| `-manifest` | | Manifest to build from (required, unless `-jobs`) |
+| `-force` | | With `-jobs` and a `resume` file: make again the blobs a run before this one already made |
+| `-jobs` | | JSON file of folders to pack, each into its own blob, instead of `-manifest` and `-out`: see [Blobs in an S3-compatible store](#blobs-in-an-s3-compatible-store) |
+| `-out` | | Output `.blob` file, or `s3://id/key` (required) |
 | `-dir` | | Fill each item's `src` as `<dir>/<url>` when the manifest has none |
 | `-id` | manifest's id, else fresh | Guid to stamp |
+| `-time` | manifest's time, else none | The blob's date: RFC 3339 (`2026-12-11T10:30:05Z`), or `now` |
 | `-base` | manifest's dir | Resolve relative `src` paths against this dir |
 | `-nocase` | | Force the blob case-insensitive |
 | `-strict` | | Fail (not warn) if the rebuilt data CRC differs from the manifest's `dataCRC32` |
 | `-skip-unchanged` | | No-op when the output already exists with the pinned id (no source file is read) |
+| `-parallel` | `16` | For an `s3://id/key` output, how many parts go at once, 1 to 32 |
+| `-credentials` | | For an `s3://id/key` output, the file with the profile `id`: see [Blobs in an S3-compatible store](#blobs-in-an-s3-compatible-store) |
 
 `dump`:
 
@@ -57,6 +64,7 @@ mkskill:
 | `-file <key>` | | Single-entry mode: extract only the entry with this key |
 | `-out <file>` | | Single-entry destination: an explicit path (a dir if it ends in a separator) |
 | `-stdout` | | Single-entry destination: write the entry's bytes to stdout |
+| `-credentials` | | For an `s3://id/key` blob, the file with the profile `id`: see [Blobs in an S3-compatible store](#blobs-in-an-s3-compatible-store) |
 
 > **Full mode** (`-baseout` only) extracts every entry; `-manifest <file>` additionally
 > emits the round-trippable manifest. **Single-entry mode** (`-file <key>`) extracts just
@@ -69,6 +77,7 @@ mkskill:
 |---|---|---|
 | `-config` | | JSON server config: the config names the blobs to open |
 | `-auto` | | Blob to serve from the config **it carries inside** |
+| `-credentials` | | For `s3://id/key` blobs, the file with their profiles: see [Blobs in an S3-compatible store](#blobs-in-an-s3-compatible-store) |
 
 > Exactly one of the two: `-config` and `-auto` cannot be combined, and nothing is merged.
 
@@ -88,6 +97,15 @@ mkskill:
 | `-from` | | The old blob (required) — must be the one the patch was made from |
 | `-diff` | | The patch `.blob` written by `diff` (required) |
 | `-out` | | Output `.blob`: the new blob, rebuilt byte for byte (required) |
+
+`upload`:
+
+| Flag | Default | Description |
+|---|---|---|
+| `-blob` | | The blob file to upload (required) |
+| `-out` | | Where to store it: `s3://id/key` (required) |
+| `-parallel` | `16` | How many parts go at once, 1 to 32 |
+| `-credentials` | | The file with the profile `id`: see [Blobs in an S3-compatible store](#blobs-in-an-s3-compatible-store) |
 
 `generate-claude-skill`:
 

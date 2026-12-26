@@ -9,7 +9,9 @@ mkskill:
 `capi/` holds a dependency-free reader for the format in plain C (C99 / C11,
 MSVC or gcc, 32 or 64 bit), a small command-line tool built on it, and a
 Harbour wrapper that exposes the reader as Harbour functions. They read a
-blob through a file mapping and give the same answers as the Go package:
+blob through a file mapping — or, for one that is not a local file, through a
+read function (`mskblob_open_reader`, `MskBlobOpenReader`), the counterpart of
+Go's `OpenReaderAt` — and give the same answers as the Go package:
 header, entries, exact and wildcard lookup, bounded sequential reads, crc32
 checks, extraction and nested blobs.
 

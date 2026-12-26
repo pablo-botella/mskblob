@@ -10,12 +10,14 @@ mkskill:
 mskblob info     -blob <file>                  [-short]
 mskblob list     -blob <file>                  [-md | -json] [-o f]
 mskblob manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
-mskblob create   -manifest <f> -out <blob>     [-id guid] [-base d] [-nocase] [-skip-unchanged]
+mskblob create   -manifest <f> -out <blob>     [-id guid] [-time t] [-base d] [-nocase] [-skip-unchanged]
+mskblob create   -jobs <file>                  [-force] [-parallel n] [-credentials f]   (folders → one blob each)
 mskblob dump     -blob <file> -baseout <dir>   [-manifest f]
 mskblob dump     -blob <file> -file <key>      (-baseout d | -out f | -stdout)
 mskblob serve    -config <file> | -auto <blob>
 mskblob diff     -from <old> -to <new> -out <patch>  [-id guid]
 mskblob patch    -from <old> -diff <patch> -out <new>
+mskblob upload   -blob <file> -out <s3://id/key>     [-parallel n] [-credentials f]
 ```
 
 `go install github.com/pablo-botella/mskblob/cmd/mskblob@latest`
@@ -43,7 +45,11 @@ mskblob patch    -from <old> -diff <patch> -out <new>
   writes `"mime"` on each scanned file whose **name** matches a mask: first match
   wins, no match = no mime (served by extension). It only assigns types — it does
   not filter files — and follows `-nocase`.
-- `create` reads a JSON manifest (`{id?, nocase?, items:[{url, src, [key],
+- `create` dates the blob **only when told**: `-time <RFC 3339>` (or `-time now`),
+  else the manifest's `"time"`; with neither the blob has no date and the build
+  stays reproducible. `info`/`list` show it, and `list -json`/`dump -manifest` emit
+  `"time"`, only for a blob that has one.
+- `create` reads a JSON manifest (`{id?, nocase?, time?, items:[{url, src, [key],
   [filename], [restype], [mime]}]}`, a bare `[…]` array, or a `<url>\t<src>` text list);
   relative `src` resolves against `-base` (default: the manifest's dir). For a
   manifest with **no** src (e.g. from `list -json`), `-dir <srcdir>` fills each
@@ -133,6 +139,13 @@ Same JSON as `-config`, except `blobs[].file` may be omitted = **this same blob*
 missing / wrongly flagged / with a url / invalid JSON → startup error. `-auto` and
 `-config` are mutually exclusive: nothing is merged. A nested blob's own config is
 ignored when its parent is served.
+
+**Statics answer byte ranges** (`Range` → 206, `If-Range`, `HEAD`, `Content-Length`);
+`ETag` = crc32. **`Last-Modified` is opt-in per mount:** `"last_modified": true` sends
+the date of the blob finally mounted (a nested blob's own) with its static entries and
+answers `If-Modified-Since`; nothing for a blob without a date, nor for templates; a
+`Last-Modified` in `headers` wins. Pair it with a `Cache-Control`, or browsers may
+reuse responses heuristically.
 
 **A URL that is not an entry is a 404 unless the mount declares otherwise.** Two
 per-mount options, off by default, each a list tried in order (first hit wins):

@@ -10,6 +10,7 @@ mkskill:
 - [Quick start](#quick-start)
 - [Go API](#go-api)
 - [Patches](#patches)
+- [Blobs in an S3-compatible store](#blobs-in-an-s3-compatible-store)
 - [CLI](#cli)
 - [Manifest format](#manifest-format)
 - [Binary format](#binary-format)

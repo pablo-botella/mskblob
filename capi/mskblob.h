@@ -13,7 +13,8 @@
  * Windows, mmap elsewhere): nothing is copied, the index is parsed in place
  * and entry bytes are read straight from the mapping. mskblob_parse does the
  * same over bytes the caller already holds, which is how a nested blob is
- * opened in place too.
+ * opened in place too. mskblob_open_reader needs neither: it reads the blob
+ * through a function the caller supplies, piece by piece.
  *
  * On-disk format (little-endian):
  *
@@ -24,6 +25,7 @@
  *     8   count       uint32  number of index entries
  *     12  dataCRC     uint32  crc32 (IEEE) of block D
  *     16  dataOffset  uint32  absolute offset where block D begins
+ *     20  time        uint64  the blob's date, Unix seconds (UTC); 0 = none
  *   BLOCK B — id (64 bytes): GUID as ASCII, zero-padded
  *   BLOCK C — index (count entries, each padded to a 16-byte boundary):
  *     entrysize uint32   total bytes of this entry (incl. itself + pad)
@@ -98,6 +100,7 @@ typedef struct {
     uint32_t data_crc32;
     uint64_t data_offset;
     uint64_t data_size;   /* bytes in block D */
+    uint64_t time;        /* the blob's date, Unix seconds (UTC); 0 when it carries none */
 } mskblob_header;
 
 typedef struct mskblob mskblob;
@@ -111,9 +114,33 @@ int mskblob_parse(const void *data, size_t len, mskblob **out);
  * released in mskblob_close. */
 int mskblob_open(const char *path, mskblob **out);
 
+/* mskblob_open_reader builds a reader over a blob that is neither a local
+ * file nor bytes in memory: read fetches it from wherever it lives — a
+ * database, an object store asked for byte ranges, a file too large to map —
+ * and size is its length in bytes.
+ *
+ * read must copy exactly len bytes at absolute offset off into buf and return
+ * MSKBLOB_OK; any other value is a failure, returned to the caller of the
+ * function that needed the bytes (as it is when negative, else MSKBLOB_E_IO).
+ * It is never asked for bytes beyond size. ctx is passed back untouched.
+ *
+ * Opening calls read twice: the 128-byte header, then the whole index in one
+ * piece. After that every entry is read on demand, at its own offset: as
+ * asked by mskblob_read / mskblob_readbytes, whole by mskblob_readall, and in
+ * 64 KiB pieces by mskblob_verify, mskblob_verify_all and mskblob_extract —
+ * buffering over a slow origin is read's business. mskblob_data has no bytes
+ * to point at and returns NULL. An entry may be larger than the address
+ * space: it is then read in parts, not with mskblob_readall.
+ *
+ * read and ctx stay the caller's: mskblob_close releases neither, and they
+ * must outlive the reader and the readers of the blobs nested in it. */
+typedef int (*mskblob_read_fn)(void *ctx, uint64_t off, void *buf, size_t len);
+int mskblob_open_reader(mskblob_read_fn read, void *ctx, uint64_t size, mskblob **out);
+
 /* mskblob_open_nested parses the entry (which must carry MSKBLOB_MSKBLOB) of
- * parent as a blob of its own. The child borrows the parent's bytes: close
- * the child first. */
+ * parent as a blob of its own, in place. The child borrows what the parent
+ * reads from — its bytes, or its read function — so that must outlive it:
+ * with mskblob_open or mskblob_parse, close the child first. */
 int mskblob_open_nested(const mskblob *parent, const mskblob_item *it, mskblob **out);
 
 void mskblob_close(mskblob *b);
@@ -156,7 +183,8 @@ void mskblob_findclose(mskblob_find *f);
 int mskblob_match(const char *pattern, const char *name, int nocase);
 
 /* mskblob_data returns a pointer to the entry's bytes inside the blob
- * (it->size bytes). No copy, no check. */
+ * (it->size bytes). No copy, no check. NULL for a blob opened with
+ * mskblob_open_reader, which has no bytes in memory. */
 const void *mskblob_data(const mskblob *b, const mskblob_item *it);
 
 /* mskblob_readbytes reads an entry the way ReadFile reads a file, bounded
@@ -164,13 +192,16 @@ const void *mskblob_data(const mskblob *b, const mskblob_item *it);
  * call copies up to len bytes into buf, sets *got to the number copied and
  * advances; at the end *got is 0. Reading a different entry starts that one
  * from its first byte. mskblob_readseek moves the position within the entry
- * (pos = 0 restarts it). The blob keeps one read position. */
+ * (pos = 0 restarts it). The blob keeps one read position. When the reader
+ * of mskblob_open_reader fails, its error is returned and the position does
+ * not move. */
 int mskblob_readbytes(mskblob *b, const mskblob_item *it, void *buf, size_t len, size_t *got);
 int mskblob_readseek(mskblob *b, const mskblob_item *it, uint64_t pos);
 
 /* mskblob_read copies up to len bytes of the entry starting at offset bytes
  * into it, without touching the read position, and returns the number
- * copied: fewer than len at the end, 0 once past it. */
+ * copied: fewer than len at the end, 0 once past it — and 0 as well when the
+ * reader of mskblob_open_reader fails (mskblob_readbytes tells the two apart). */
 size_t mskblob_read(const mskblob *b, const mskblob_item *it, uint64_t offset, void *buf, size_t len);
 
 /* mskblob_readall returns the whole entry as a NUL-terminated copy the
@@ -185,7 +216,8 @@ int mskblob_verify(const mskblob *b, const mskblob_item *it);
 int mskblob_verify_all(const mskblob *b);
 
 /* mskblob_extract writes the entry's bytes to path (created or truncated),
- * verifying the crc32 first. */
+ * verifying the crc32 first. Through mskblob_open_reader the entry is fetched
+ * once and checked while it is written: a file that fails is removed. */
 int mskblob_extract(const mskblob *b, const mskblob_item *it, const char *path);
 
 /* mskblob_restype_names fills buf with the comma-separated flag names of

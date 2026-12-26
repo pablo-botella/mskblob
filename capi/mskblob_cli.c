@@ -48,6 +48,24 @@ static const char *entry_name(const mskblob_item *it)
     return it->url[0] ? it->url : it->key;
 }
 
+/* fmt_time writes a blob's date — Unix seconds, UTC — as RFC 3339, the way the
+ * Go tool prints it. The calendar is worked out here rather than with gmtime,
+ * which is neither reentrant nor good for every 64-bit value. */
+static const char *fmt_time(uint64_t sec, char *buf, size_t len)
+{
+    uint64_t days = sec / 86400, rem = sec % 86400;
+    uint64_t z = days + 719468, era = z / 146097, doe = z - era * 146097;
+    uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    uint64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    uint64_t mp = (5 * doy + 2) / 153;
+    unsigned d = (unsigned)(doy - (153 * mp + 2) / 5 + 1);
+    unsigned m = (unsigned)(mp < 10 ? mp + 3 : mp - 9);
+    unsigned long long y = (unsigned long long)(yoe + era * 400 + (m <= 2 ? 1 : 0));
+    snprintf(buf, len, "%04llu-%02u-%02uT%02u:%02u:%02uZ", y, m, d,
+             (unsigned)(rem / 3600), (unsigned)(rem % 3600 / 60), (unsigned)(rem % 60));
+    return buf;
+}
+
 /* --- info ----------------------------------------------------------------- */
 
 static int cmd_info(const char *path)
@@ -63,6 +81,10 @@ static int cmd_info(const char *path)
     printf("id:      %s\n", h->id);
     printf("entries: %u\n", (unsigned)h->count);
     printf("nocase:  %s\n", h->nocase ? "true" : "false");
+    if (h->time) { /* only a blob that carries a date shows one */
+        char when[64]; /* room for any 64-bit value, not only sane years */
+        printf("time:    %s\n", fmt_time(h->time, when, sizeof when));
+    }
     printf("dataCRC: 0x%08x\n", (unsigned)h->data_crc32);
     printf("data:    %llu bytes\n", (unsigned long long)h->data_size);
     mskblob_close(b);
@@ -287,7 +309,8 @@ static int usage(void)
     fprintf(stderr,
         "Usage: mskblob-c <command> <file.blob> [args]\n"
         "\n"
-        "  info   <file.blob>                 header: id, version, entries, nocase, data crc and size\n"
+        "  info   <file.blob>                 header: id, version, entries, nocase, data crc and size,\n"
+        "                                     and the blob's time when it carries one\n"
         "  list   <file.blob> [pattern]       header plus the entries, all or those matching * ? on url/key\n"
         "  verify <file.blob>                 check every crc32, nested blobs included\n"
         "  dump   <file.blob> <outdir>        extract every entry under outdir, by url (or key)\n"

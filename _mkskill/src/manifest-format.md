@@ -29,6 +29,18 @@ One JSON shape is used everywhere — `create` reads it; `manifest`, `dump` and
 }
 ```
 
+**The blob's date** — an optional top-level `"time"`, next to `"id"`:
+
+```json
+{ "id": "947d88a9-7196-490c-87dd-9a8a1262b0ec", "time": "2026-12-11T10:30:05Z", "items": [ … ] }
+```
+
+It is RFC 3339; an offset or a fraction of a second is accepted and normalised, since
+the blob stores UTC to the second. Without it the blob carries **no date** — nothing
+is taken from the clock or from the source files, so the same manifest keeps giving
+the same bytes. `list -json` and `dump -manifest` write it only for a blob that has
+one.
+
 **Declarative fields** — what to pack (read on `create`):
 
 | Field | Required | Meaning |

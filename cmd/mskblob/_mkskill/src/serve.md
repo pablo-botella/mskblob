@@ -25,6 +25,19 @@ mskblob serve -auto site.blob       # the blob carries its config
 
 Each blob mounts as a sub-mux under its `base`; static entries stream lazily and **template** entries are rendered (`html/template`) with the merged variables. Each goes out with the `Content-Type` it declares (`mime` in the manifest); one that declares none gets it from its url's extension when static, and `text/html` when it is a template; a `Content-Type` in `headers` overrides both for every entry of the mount. `vars` and `headers` exist at two levels — global and per-blob — and merge, the blob's winning. Serves HTTPS when `tls.cert`/`tls.key` are set, else plain HTTP. Only `blobs[].file` is required (`addr` defaults to `:8080`, `base` to `/`). An entry flagged `nomux` is never routed, whatever its url.
 
+### Ranges and `Last-Modified`
+
+Static entries go out with `Content-Length` and answer **byte ranges** (`Range` → `206`), so audio and video can seek and a broken download can resume. `ETag` is the entry's crc32 and answers `If-None-Match` with `304`.
+
+`Last-Modified` is **off unless a mount asks for it**: `"last_modified": true` sends the date of the blob mounted there — for a nested blob, its own — with its static entries, and answers `If-Modified-Since`.
+
+```json
+{ "file": "site.blob", "base": "/", "last_modified": true,
+  "headers": [ { "name": "Cache-Control", "value": "no-cache" } ] }
+```
+
+Nothing is sent for a blob without a date (see `create -time`), nor for templates; a `Last-Modified` among the mount's `headers` wins. It is opt-in because a response with `Last-Modified` and no `Cache-Control` may be reused by a browser for a while without asking: set a `Cache-Control` next to it to decide that yourself.
+
 ### Serving a blob nested in another
 
 A nested blob is served only when the config names it — nothing is mounted by itself. `internal_path` lists the **keys to descend through**, outermost first, one nested blob per element; it is an array because a key may contain slashes of its own:

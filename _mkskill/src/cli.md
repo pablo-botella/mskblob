@@ -10,12 +10,14 @@ mkskill:
 mskblob info     -blob <file>                  [-short]
 mskblob list     -blob <file>                  [-md | -json] [-o f]
 mskblob manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
-mskblob create   -manifest <f> -out <blob>     [-id guid] [-base d] [-nocase] [-skip-unchanged]
+mskblob create   -manifest <f> -out <blob>     [-id guid] [-time t] [-base d] [-nocase] [-skip-unchanged]
+mskblob create   -jobs <file>                  [-force] [-parallel n] [-credentials f]   (folders → one blob each)
 mskblob dump     -blob <file> -baseout <dir>   [-manifest f]
 mskblob dump     -blob <file> -file <key>      (-baseout d | -out f | -stdout)
 mskblob serve    -config <file> | -auto <blob>
 mskblob diff     -from <old> -to <new> -out <patch>  [-id guid]
 mskblob patch    -from <old> -diff <patch> -out <new>
+mskblob upload   -blob <file> -out <s3://id/key>     [-parallel n] [-credentials f]
 mskblob generate-claude-skill                  [-dst f] [-global] [-force]
 mskblob generate-agent-docs                    [-dst f] [-force]
 ```
@@ -132,6 +134,11 @@ mskblob create -manifest prod-img.json -out prod-img.blob -base ./assets
 - relative `src` paths resolve against `-base` (default: the manifest's own
   directory);
 - the GUID is taken from `-id`, else the manifest's `id`, else freshly generated;
+- the blob carries a **date** only when given one: `-time`, else the manifest's
+  `"time"`. It is RFC 3339 (`-time 2026-12-11T10:30:05Z`), stored to the second in
+  UTC; `-time now` takes the clock. With neither the blob has **no date** — nothing
+  is read from the clock or from the files — so the same manifest keeps giving the
+  same bytes. `info` and `list` show the date of a blob that has one;
 - missing `filename` defaults to `url`; missing/zero `restype` defaults to `static`;
 - an item may declare its `Content-Type` with `"mime"`; without it nothing is stored
   and the entry is served by its url's extension;
@@ -212,6 +219,24 @@ mskblob serve -config server.json
   ]
 }
 ```
+
+Static entries are served with `Content-Length` and answer **byte ranges** (`Range`
+→ `206`), so audio and video can seek and a download can resume; `ETag` is the
+entry's crc32 (`If-None-Match` → `304`).
+
+**`Last-Modified` is off unless a mount asks for it.** `"last_modified": true` on a
+mount sends the date of the blob mounted there — a nested blob's own, not its
+parent's — with its static entries, and answers `If-Modified-Since`:
+
+```json
+{ "file": "site.blob", "base": "/", "last_modified": true,
+  "headers": [ { "name": "Cache-Control", "value": "no-cache" } ] }
+```
+
+Nothing is sent for a blob that has no date, nor for templates. It is opt-in for a
+reason: given `Last-Modified` and no `Cache-Control`, a browser may reuse a response
+for a while without asking — set a `Cache-Control` alongside, as above, to decide
+that yourself.
 
 `tls`, `vars`, `headers`, and per-blob `id`/`vars`/`headers` are all optional;
 `addr` defaults to `:8080` and `base` to `/`. This is also the reference for how
@@ -348,6 +373,19 @@ blob whose bytes the old one lacks plus a control entry that names both blobs an
 describes every entry of the new one; `-id` pins its guid. `patch` rebuilds the new
 blob **byte for byte**, refuses an old blob that is not the one the patch was made
 from, checks the result's sha256, and leaves `-out` untouched on any failure.
+
+### `mskblob-cluster` — many blobs as one tree of files
+
+A second command, [`cmd/mskblob-cluster`](https://github.com/pablo-botella/mskblob/tree/main/cmd/mskblob-cluster#readme)
+, takes a JSON file of
+routes, each one read from a blob on disk or in an S3-compatible store, and serves
+and queries them all as one tree: `/data/2401/a/b.pdf` is the entry `a/b.pdf` of the
+blob of the route `/data/2401`. It keeps an index of the cluster in a SQLite file, reads
+a copy of a blob when another fails, and writes a report of what the cluster holds,
+file by file, with SHA-256 and a comparison with the folders the blobs were made
+from. It is a module of its own, so that what it depends on — SQLite, through cgo —
+is no dependency of this one.
+
 
 ---
 

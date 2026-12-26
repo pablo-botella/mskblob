@@ -109,18 +109,20 @@ func TestHandlerUsesMime(t *testing.T) {
 	b, _ := mimeBlob(t,
 		mem("site.json", "", "application/manifest+json", "{}", mskblob.Static), // declared beats the extension
 		mem("about", "", "text/html; charset=utf-8", "<p>", mskblob.Static),     // no extension at all
-		mem("font.woff2", "", "font/woff2", "W", mskblob.Static),                // an extension the table lacks
+		mem("model.glb", "", "model/gltf-binary", "G", mskblob.Static),          // an extension the table lacks
 		mem("logo.png", "", "", "P", mskblob.Static),                            // undeclared: by extension
-		mem("notes.txt", "", "", "T", mskblob.Static),                           // undeclared and unknown
+		mem("notes.txt", "", "", "T", mskblob.Static),                           // undeclared: by extension
+		mem("notes.xyz", "", "", "X", mskblob.Static),                           // undeclared and unknown
 	)
 	srv := httptest.NewServer(b.Handler("/", nil))
 	defer srv.Close()
 	for _, c := range []struct{ path, want string }{
 		{"/site.json", "application/manifest+json"},
 		{"/about", "text/html; charset=utf-8"},
-		{"/font.woff2", "font/woff2"},
+		{"/model.glb", "model/gltf-binary"},
 		{"/logo.png", "image/png"},
-		{"/notes.txt", "application/octet-stream"},
+		{"/notes.txt", "text/plain; charset=utf-8"},
+		{"/notes.xyz", "application/octet-stream"},
 	} {
 		resp, err := http.Get(srv.URL + c.path)
 		if err != nil {
@@ -132,6 +134,55 @@ func TestHandlerUsesMime(t *testing.T) {
 		}
 		if ct := resp.Header.Get("Content-Type"); ct != c.want {
 			t.Errorf("GET %s Content-Type = %q, want %q", c.path, ct, c.want)
+		}
+	}
+}
+
+// Every extension the table knows, whatever the case and the path around it, and
+// what it answers to the ones it does not.
+func TestMimeByExt(t *testing.T) {
+	for ext, want := range map[string]string{
+		".html":        "text/html; charset=utf-8",
+		".htm":         "text/html; charset=utf-8",
+		".css":         "text/css; charset=utf-8",
+		".js":          "application/javascript",
+		".mjs":         "application/javascript",
+		".json":        "application/json",
+		".map":         "application/json",
+		".webmanifest": "application/manifest+json",
+		".xml":         "application/xml",
+		".txt":         "text/plain; charset=utf-8",
+		".md":          "text/markdown; charset=utf-8",
+		".csv":         "text/csv; charset=utf-8",
+		".ico":         "image/x-icon",
+		".png":         "image/png",
+		".jpg":         "image/jpeg",
+		".jpeg":        "image/jpeg",
+		".svg":         "image/svg+xml",
+		".gif":         "image/gif",
+		".webp":        "image/webp",
+		".avif":        "image/avif",
+		".bmp":         "image/bmp",
+		".ttf":         "font/ttf",
+		".woff":        "font/woff",
+		".woff2":       "font/woff2",
+		".otf":         "font/otf",
+		".eot":         "application/vnd.ms-fontobject",
+		".mp3":         "audio/mpeg",
+		".wav":         "audio/wav",
+		".ogg":         "audio/ogg",
+		".mp4":         "video/mp4",
+		".webm":        "video/webm",
+		".pdf":         "application/pdf",
+		".wasm":        "application/wasm",
+		".zip":         "application/zip",
+		".xyz":         "application/octet-stream",
+		"":             "application/octet-stream",
+	} {
+		for _, name := range []string{"a" + ext, "/dir.css/a" + ext, "A" + strings.ToUpper(ext)} {
+			if got := mskblob.MimeByExt(name); got != want {
+				t.Errorf("MimeByExt(%q) = %q, want %q", name, got, want)
+			}
 		}
 	}
 }

@@ -19,13 +19,17 @@ go install github.com/pablo-botella/mskblob/cmd/mskblob@latest    # CLI
 - **GUID sync token** — the header carries a GUID so a loader can confirm a
   deployed `.blob` matches the program that expects it.
 - **HTTP-ready** — `Blob.Handler(base)` is a drop-in `http.Handler` with ETag,
-  conditional `If-None-Match → 304`, and MIME by extension — or the one an entry
-  declares for itself.
+  conditional `If-None-Match → 304`, byte ranges (media can seek, downloads can
+  resume), and MIME by extension — or the one an entry declares for itself.
+- **Datable** — a blob can carry a date in its header; it has one only when told,
+  so builds stay reproducible.
 - **Nestable** — an entry can hold another blob, mounted in place with
   `Blob.OpenBlob(key)`: a whole tree of independently built, independently
   verifiable blobs ships as one file.
 - **One JSON manifest shape** for create / inspect / dump — human-readable, with
   hex numbers and no float-precision traps.
+- **Local or remote** — a blob opens from a file or over any `io.ReaderAt`; `msks3` reads
+  it from an S3-compatible store, and so does the CLI.
 - **Readable from C and Harbour** — `capi/` has a dependency-free C reader, a
   command-line tool and a Harbour wrapper, so a blob built here can be opened by
   programs that are not Go.
@@ -44,6 +48,7 @@ another blob**, fully standalone: nothing here depends on miniskin.
 - [Quick start](#quick-start)
 - [Go API](#go-api)
 - [Patches](#patches)
+- [Blobs in an S3-compatible store](#blobs-in-an-s3-compatible-store)
 - [CLI](#cli)
 - [Manifest format](#manifest-format)
 - [Binary format](#binary-format)
@@ -110,8 +115,8 @@ The blob is a **sub-mux**: you register only the base on your own mux and
 `Handler` routes everything below it by relative URL. The **default** handler
 (`nil` middleware) serves **only static** entries — streamed **lazily** from the
 file (nothing resident in RAM, vital for a 245 MB image set), with `ETag` = crc32
-(`If-None-Match` → `304`) and a `Content-Type` by extension, unless the entry
-declares its own (`Mime`). Anything else (a
+(`If-None-Match` → `304`), byte ranges (`Range` → `206`) and a `Content-Type` by
+extension, unless the entry declares its own (`Mime`). Anything else (a
 template, or an unknown URL) is treated as if it weren't there → `404`. An entry
 flagged `nomux` is never routed at all — reach it by key.
 
@@ -150,14 +155,32 @@ listening/TLS/config); that lives in your app (or the `mskblob serve` CLI).
 
 ```go
 func Write(path string, items []Item, opts Options) (id string, err error)
+func WriteTo(w Target, items []Item, opts Options) (Header, error) // to something that is not a file
+func HeadSize(items []Item) int64   // bytes before the data: what WriteTo writes last
 func NewID() (string, error)   // a random RFC-4122 v4 GUID
 
 type Options struct {
     ID            string // guid to stamp; a fresh v4 GUID is generated when empty
     NoCase        bool   // record the blob as case-insensitive (URL/Key lookups fold case)
     SkipUnchanged bool   // with a pinned ID, skip the write (no Src read) when path already holds that id
+    Time          time.Time // the blob's date; zero (the default) = it carries none
 }
+
+type Target interface { io.Writer; io.WriterAt } // an *os.File, an msks3.Writer
 ```
+
+`WriteTo` writes the same bytes `Write` does, to a `Target`: the data in order, each
+source read once, and then the header and the index at the beginning — the first
+`HeadSize(items)` bytes, which the target must still accept. It returns the header of
+what it wrote. `Write` and `WriteTo` refuse an index that would not fit in 4 GiB, the
+most the header can point past.
+
+`Time` dates the blob. It is **optional and never taken from the clock**: leave it
+zero and the blob has no date and is byte for byte what it always was, so the same
+items, id and options keep giving the same file. Given, it is stored in the header
+to the second, in UTC, and is part of the blob's bytes — another date is another
+file. It must be later than `1970-01-01T00:00:00Z`. A `Manifest` has the same field
+(`Manifest.Time`, `"time"` in JSON), which `Manifest.Write` passes on.
 
 ### Opening
 
@@ -166,18 +189,44 @@ func Open(path string) (*Blob, error)              // open + read index into mem
 func Load(path, expectID string) (*Blob, error)    // Open + verify GUID when expectID != ""
 func ReadHeader(path string) (Header, error)       // cheap: 128-byte header only
 
+func OpenReaderAt(r io.ReaderAt, size int64) (*Blob, error)                  // a blob that is not a local file
+func LoadReaderAt(r io.ReaderAt, size int64, expectID string) (*Blob, error) // + verify the GUID
+func ReadHeaderAt(r io.ReaderAt, size int64) (Header, error)                 // its header only, never the index
+
+
 type Header struct {
     Version   uint8
     ID        string
     Count     uint32
     DataCRC32 uint32
     DataSize  int64
+    NoCase    bool
+    Time      time.Time // the blob's date, UTC to the second; zero when it carries none
 }
 ```
 
 `ReadHeader` is the cheap path for cache checks: it reads only the 128-byte header
 (magic, version, count, data crc, and the GUID) without touching the index or
 data — enough to confirm a deployed file matches the program via its GUID.
+
+`OpenReaderAt` opens a blob from **wherever it lives** — memory, a database, an
+object store asked for byte ranges: `r` reads it and `size` is its length, which a
+reader cannot tell by itself. The result is an ordinary `*Blob` — lookups, `Bytes`,
+`Reader`, `Handler` with its ranges, nested blobs.
+
+```go
+b, err := mskblob.OpenReaderAt(bytes.NewReader(data), int64(len(data)))
+```
+
+- Opening makes **two reads**: the 128-byte header, then the whole index in one
+  piece. Nothing of the data is touched.
+- Each entry is then read on demand at its own offset: `Bytes` in one read,
+  `Reader` in as many as its consumer makes, and a range request asks only for its
+  part. Over a slow origin, buffering or reading ahead is `r`'s business.
+- `r` must be safe for concurrent use if the blob is — as it is when served.
+- **`r` stays yours**: `Close` does not close it. It does end the blob — later
+  reads, also on blobs nested in it, return `ErrClosed` — so `r` can be released
+  afterwards.
 
 ### Nested blobs
 
@@ -280,7 +329,60 @@ entries; a middleware sees every request (item `nil` if absent) and its return
 drives dispatch. A static entry goes out with the `Content-Type` it declares
 (`Item.Mime`), else with the one `MimeByExt` gives for its URL. To decide the type
 yourself, set `Content-Type` on the response in the middleware and return
-`DispatchAuto`: a header already set is left alone. An entry flagged `Nomux` is **not routed**: for the handler and for
+`DispatchAuto`: a header already set is left alone.
+
+`MimeByExt` is a fixed table, the same on every machine (the system's mime files and
+registry are not consulted), and ignores case:
+
+| extension | `Content-Type` |
+|---|---|
+| `.html` `.htm` | `text/html; charset=utf-8` |
+| `.css` | `text/css; charset=utf-8` |
+| `.js` `.mjs` | `application/javascript` |
+| `.json` `.map` | `application/json` |
+| `.webmanifest` | `application/manifest+json` |
+| `.xml` | `application/xml` |
+| `.txt` | `text/plain; charset=utf-8` |
+| `.md` | `text/markdown; charset=utf-8` |
+| `.csv` | `text/csv; charset=utf-8` |
+| `.ico` | `image/x-icon` |
+| `.png` | `image/png` |
+| `.jpg` `.jpeg` | `image/jpeg` |
+| `.svg` | `image/svg+xml` |
+| `.gif` | `image/gif` |
+| `.webp` | `image/webp` |
+| `.avif` | `image/avif` |
+| `.bmp` | `image/bmp` |
+| `.ttf` | `font/ttf` |
+| `.woff` | `font/woff` |
+| `.woff2` | `font/woff2` |
+| `.otf` | `font/otf` |
+| `.eot` | `application/vnd.ms-fontobject` |
+| `.mp3` | `audio/mpeg` |
+| `.wav` | `audio/wav` |
+| `.ogg` | `audio/ogg` |
+| `.mp4` | `video/mp4` |
+| `.webm` | `video/webm` |
+| `.pdf` | `application/pdf` |
+| `.wasm` | `application/wasm` |
+| `.zip` | `application/zip` |
+| anything else | `application/octet-stream` |
+
+Declare the mime of an entry for whatever the table cannot know: a name with no
+extension, an extension of your own, or a text that is not UTF-8.
+
+A static entry is served through `http.ServeContent`: streamed from the file, with
+`Content-Length`, `HEAD`, and **byte ranges** — `Range` → `206` (several ranges
+too), `If-Range`, `416` past the end — so media can seek and a download can resume.
+`ETag` is the entry's crc32 and answers `If-None-Match` with `304`. **`Last-Modified`
+is not sent** unless it is already set on the response, the same hook as the type:
+set it in the middleware — `w.Header().Set("Last-Modified",
+b.Header().Time.Format(http.TimeFormat))` for the blob's own date — and the handler
+serves with it and answers `If-Modified-Since`. It is left off by default because
+a response with `Last-Modified` and no `Cache-Control` lets a browser reuse it for
+a while without asking.
+
+An entry flagged `Nomux` is **not routed**: for the handler and for
 the middleware alike it counts as absent, and stays reachable by key. It is the **only** part touching `net/http`; everything else is
 router-agnostic, so you can also ignore `Handler` and build serving yourself from
 `GetByURL`/`Reader`.
@@ -355,8 +457,9 @@ err = mskpatch.Apply("site-v1.blob", "v1-to-v2.blob", "site-v2.blob")
 
 **A patch is an ordinary blob.** Besides the new bytes it carries one control entry,
 at the fixed key `ControlKey` and flagged `mskblobpatch,nomux` — key-only, never
-served. It names A and B (the guid and the sha256 of each file) and describes every
-entry of B: its names, flags and mime, and where its bytes come from.
+served. It names A and B (the guid and the sha256 of each file), gives B's date when
+it has one, and describes every entry of B: its names, flags and mime, and where its
+bytes come from. The patch blob itself carries no date.
 
 **Entries are compared by content.** An entry of B whose bytes A already has (same
 crc32 and size) travels as a reference, whatever its url, key, flags or mime were in A —
@@ -374,18 +477,175 @@ that is also one of its inputs.
 
 ---
 
+## Blobs in an S3-compatible store
+
+The `msks3` subpackage reads an object of any store that speaks the S3 protocol, in
+pieces, as the `io.ReaderAt` that `OpenReaderAt` takes. The blob is opened and served
+without being downloaded. It uses the standard library alone, and a program that
+imports only `mskblob` compiles none of it.
+
+```go
+import "github.com/pablo-botella/mskblob/msks3"
+
+obj, err := msks3.Open(msks3.Config{
+    Endpoint:  "https://s3.example.com", // always named: no provider is assumed
+    Region:    "auto",
+    PathStyle: true,                     // endpoint/bucket/key; false = bucket.endpoint/key
+    AccessKey: access,                   // both keys empty = unsigned, for a public object
+    SecretKey: secret,
+}, "bucket", "site.blob")
+b, err := mskblob.OpenReaderAt(obj, obj.Size())
+```
+
+```go
+func Open(cfg Config, bucket, key string) (*Object, error)
+func Put(ctx context.Context, cfg Config, bucket, key string, r io.ReaderAt, size int64) (etag string, err error)
+func Create(ctx context.Context, cfg Config, bucket, key string, head, expect int64) (*Writer, error)
+func (o *Object) ReadAt(p []byte, off int64) (int, error)
+func (o *Object) Size() int64
+func (o *Object) ETag() string
+
+var ErrChanged error                                  // the object is not the one that was opened
+type Error struct { Status int; Code, Message string } // an answer of the store that is not data
+```
+
+- **Reading** is `GET` with `Range`. `Open` makes one request, which also brings
+  the first block: a blob whose index fits in it is open by then.
+- **Blocks.** The object is read in blocks of `Config.BlockSize` (1 MiB), and the last
+  `Config.CacheBlocks` used (64) stay in memory, so up to 64 MiB per object. Readers
+  that want the same block at once share one request. A read of two blocks or more
+  goes straight to its destination, uncached.
+- **One version.** Every read demands the `ETag` seen when opening. If the object is
+  replaced, reads that need the store fail with `ErrChanged` — old and new bytes are
+  never mixed — while blocks already in memory keep answering. Open it again to read
+  the new one.
+- **Retries.** A lost connection, a `5xx` or a `429` is tried up to four times.
+  Redirects are not followed: they mean the endpoint or the region is wrong.
+- **Storing.** `Put` replaces the object of that name. Up to `Config.PartSize` (16 MiB)
+  it goes in one request; what is larger goes in parts of that size — larger ones if
+  there would be more than 10000 — each retried on its own, up to 5 TiB. They go one
+  after another unless `Config.Parallel` says how many at once, each on a connection
+  of its own. `Config.Progress` is told after each part. The store checks the sha256 of every
+  piece and shows the object whole or not at all: a failed upload leaves what was there.
+- **Storing what is being made.** `Create` gives a `*Writer` for an object whose size is
+  not known and that is in no file: what is written goes out in parts as they fill, and
+  `Close` has the store put them together — `Abort`, or any failure, leaves what was
+  there. The first part stays in memory and goes last, so `WriteAt` can rewrite the
+  beginning of the object at the end; `head` says how much of it will be, `expect` the
+  size foreseen, 0 if unknown. That is what `mskblob.WriteTo` needs, whose header and
+  index are written last. Two parts in memory, whatever the size, and one more for
+  each part that `Config.Parallel` has on its way beyond the first:
+
+  ```go
+  w, err := msks3.Create(ctx, cfg, "bucket", "site.blob", mskblob.HeadSize(items), 0)
+  defer w.Abort()                            // nothing once closed
+  h, err := mskblob.WriteTo(w, items, mskblob.Options{})
+  err = w.Close()                            // only now is it in the store
+  ```
+- **Going on with an upload.** With `Config.Resume` set, a `Writer` that fails or is
+  given up leaves its parts in the store, and `Resume.Began` is told the id of the
+  upload as it begins, to be kept. A later `Writer` of that object, given the id in
+  `Resume.UploadID`, asks the store for the parts it has and does not send those whose
+  number, size and ETag — the MD5 of the bytes, as stores give it for a part — match
+  what it is about to send; `Writer.Resumed()` says how many. What is written need not
+  be the same: a part that differs is sent again. An id the store no longer knows
+  begins another upload.
+- **Interrupted uploads.** On failure, or when `ctx` is cancelled, the parts already
+  stored are discarded. A process that is killed cannot do it, and an upload is not
+  resumed by the next one: give the bucket a lifecycle rule that removes incomplete
+  multipart uploads, which take up space without being seen.
+- **Credentials** are the caller's business; the package never looks for them. The CLI
+  has its own way, below.
+
+### From the CLI
+
+`info`, `list`, `dump` and `serve` take `s3://id/key` where they take a blob file.
+`create` takes it as `-out`: the blob goes to the store as it is made, with no file in
+between and each source read once. `create -jobs` packs whole folders that way, each into
+its own blob. `upload` stores a blob file that already exists, as it is. `diff` and `patch` work on local files.
+
+```
+mskblob list   -blob s3://web/site.blob -credentials /etc/mskblob/credentials.json
+mskblob serve  -auto s3://web/site.blob
+mskblob create -manifest site.json -out s3://deploy/site-2.blob
+mskblob upload -blob site.blob     -out s3://deploy/site-2.blob
+```
+
+**The `id` is not the bucket.** It names a profile of the credentials file, and the
+profile says which store and which bucket it stands for today. Move the blobs to another
+bucket, or to another provider, and only the profile changes: the commands and the server
+configs that say `s3://web/…` stay as they are. The key is written as it is, with no
+encoding.
+
+The credentials file is a JSON object of profiles by id. `-credentials` says where it is,
+or the `MSKBLOB_CREDENTIALS` variable:
+
+```json
+{
+  "web":    { "endpoint": "https://s3.example.com", "region": "auto", "bucket": "site-assets",
+              "path_style": true, "access_key": "…", "secret_key": "…" },
+  "public": { "endpoint": "https://s3.example.com", "path_style": true }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `endpoint` | Scheme and host of the store (required: no provider is assumed) |
+| `region` | The region name the provider gives; required with keys |
+| `bucket` | The bucket the id stands for; left out, the bucket is called like the id |
+| `path_style` | `true` = `endpoint/bucket/key`, `false` = `bucket.endpoint/key`; which one works depends on the store |
+| `access_key`, `secret_key` | The key pair. Without them requests go unsigned, for a public object |
+
+Each of the two keys may be given in one of four ways — one only, or it is an error:
+
+| Field | Holds |
+|---|---|
+| `access_key`, `secret_key` | The key itself |
+| `access_key_b64`, `secret_key_b64` | The key, in base64 |
+| `access_key_env`, `secret_key_env` | The **name** of an environment variable holding the key |
+| `access_key_env_b64`, `secret_key_env_b64` | The name of an environment variable holding the key in base64 |
+
+```json
+{
+  "web": { "endpoint": "https://s3.example.com", "region": "auto", "bucket": "site-assets",
+           "access_key_env": "WEB_S3_ACCESS", "secret_key_env_b64": "WEB_S3_SECRET" }
+}
+```
+
+With `_env` the file holds no secret, and the variables are whichever the profile names.
+One that is not set is an error, never an unsigned request. Base64 only spares trouble
+with odd characters: it protects nothing.
+
+Everything about a store is in its profile: there is no flag for a key, a bucket or an
+endpoint. Keep the file out of the repository, serve with a key that can only read, and
+leave the one that can write where blobs are built.
+
+A `serve` config names its blobs the same way:
+
+```json
+{ "file": "s3://web/site.blob", "base": "/" }
+```
+
+A blob replaced in the store while it is being served has to be picked up by restarting
+the server; until then requests may be cut short, and the server says why on stderr. A new
+name for every version avoids it, and going back is pointing at the previous one.
+
+---
+
 ## CLI
 
 ```
 mskblob info     -blob <file>                  [-short]
 mskblob list     -blob <file>                  [-md | -json] [-o f]
 mskblob manifest -dir <dir>                    [-o f] [-base d] [-include g] [-exclude g] [-recurse] [-nocase] [-mime f]
-mskblob create   -manifest <f> -out <blob>     [-id guid] [-base d] [-nocase] [-skip-unchanged]
+mskblob create   -manifest <f> -out <blob>     [-id guid] [-time t] [-base d] [-nocase] [-skip-unchanged]
+mskblob create   -jobs <file>                  [-force] [-parallel n] [-credentials f]   (folders → one blob each)
 mskblob dump     -blob <file> -baseout <dir>   [-manifest f]
 mskblob dump     -blob <file> -file <key>      (-baseout d | -out f | -stdout)
 mskblob serve    -config <file> | -auto <blob>
 mskblob diff     -from <old> -to <new> -out <patch>  [-id guid]
 mskblob patch    -from <old> -diff <patch> -out <new>
+mskblob upload   -blob <file> -out <s3://id/key>     [-parallel n] [-credentials f]
 mskblob generate-claude-skill                  [-dst f] [-global] [-force]
 mskblob generate-agent-docs                    [-dst f] [-force]
 ```
@@ -502,6 +762,11 @@ mskblob create -manifest prod-img.json -out prod-img.blob -base ./assets
 - relative `src` paths resolve against `-base` (default: the manifest's own
   directory);
 - the GUID is taken from `-id`, else the manifest's `id`, else freshly generated;
+- the blob carries a **date** only when given one: `-time`, else the manifest's
+  `"time"`. It is RFC 3339 (`-time 2026-12-11T10:30:05Z`), stored to the second in
+  UTC; `-time now` takes the clock. With neither the blob has **no date** — nothing
+  is read from the clock or from the files — so the same manifest keeps giving the
+  same bytes. `info` and `list` show the date of a blob that has one;
 - missing `filename` defaults to `url`; missing/zero `restype` defaults to `static`;
 - an item may declare its `Content-Type` with `"mime"`; without it nothing is stored
   and the entry is served by its url's extension;
@@ -582,6 +847,24 @@ mskblob serve -config server.json
   ]
 }
 ```
+
+Static entries are served with `Content-Length` and answer **byte ranges** (`Range`
+→ `206`), so audio and video can seek and a download can resume; `ETag` is the
+entry's crc32 (`If-None-Match` → `304`).
+
+**`Last-Modified` is off unless a mount asks for it.** `"last_modified": true` on a
+mount sends the date of the blob mounted there — a nested blob's own, not its
+parent's — with its static entries, and answers `If-Modified-Since`:
+
+```json
+{ "file": "site.blob", "base": "/", "last_modified": true,
+  "headers": [ { "name": "Cache-Control", "value": "no-cache" } ] }
+```
+
+Nothing is sent for a blob that has no date, nor for templates. It is opt-in for a
+reason: given `Last-Modified` and no `Cache-Control`, a browser may reuse a response
+for a while without asking — set a `Cache-Control` alongside, as above, to decide
+that yourself.
 
 `tls`, `vars`, `headers`, and per-blob `id`/`vars`/`headers` are all optional;
 `addr` defaults to `:8080` and `base` to `/`. This is also the reference for how
@@ -719,6 +1002,19 @@ describes every entry of the new one; `-id` pins its guid. `patch` rebuilds the 
 blob **byte for byte**, refuses an old blob that is not the one the patch was made
 from, checks the result's sha256, and leaves `-out` untouched on any failure.
 
+### `mskblob-cluster` — many blobs as one tree of files
+
+A second command, [`cmd/mskblob-cluster`](https://github.com/pablo-botella/mskblob/tree/main/cmd/mskblob-cluster#readme)
+, takes a JSON file of
+routes, each one read from a blob on disk or in an S3-compatible store, and serves
+and queries them all as one tree: `/data/2401/a/b.pdf` is the entry `a/b.pdf` of the
+blob of the route `/data/2401`. It keeps an index of the cluster in a SQLite file, reads
+a copy of a blob when another fails, and writes a report of what the cluster holds,
+file by file, with SHA-256 and a comparison with the folders the blobs were made
+from. It is a module of its own, so that what it depends on — SQLite, through cgo —
+is no dependency of this one.
+
+
 ---
 
 ## Manifest format
@@ -745,6 +1041,18 @@ One JSON shape is used everywhere — `create` reads it; `manifest`, `dump` and
   ]
 }
 ```
+
+**The blob's date** — an optional top-level `"time"`, next to `"id"`:
+
+```json
+{ "id": "947d88a9-7196-490c-87dd-9a8a1262b0ec", "time": "2026-12-11T10:30:05Z", "items": [ … ] }
+```
+
+It is RFC 3339; an offset or a fraction of a second is accepted and normalised, since
+the blob stores UTC to the second. Without it the blob carries **no date** — nothing
+is taken from the clock or from the source files, so the same manifest keeps giving
+the same bytes. `list -json` and `dump -manifest` write it only for a blob that has
+one.
 
 **Declarative fields** — what to pack (read on `create`):
 
@@ -820,7 +1128,8 @@ BLOCK A — header (64 bytes)
   8   count       uint32  number of index entries
   12  dataCRC     uint32  crc32(IEEE) of block D
   16  dataOffset  uint32  absolute offset where block D begins
-  20  reserved    pad to 64
+  20  time        uint64  the blob's date, Unix seconds (UTC) — optional: 0 = none
+  28  reserved    pad to 64
 
 BLOCK B — id (64 bytes)
   guid ASCII, zero-padded — the sync token
@@ -866,7 +1175,9 @@ relocation to patch.
 `capi/` holds a dependency-free reader for the format in plain C (C99 / C11,
 MSVC or gcc, 32 or 64 bit), a small command-line tool built on it, and a
 Harbour wrapper that exposes the reader as Harbour functions. They read a
-blob through a file mapping and give the same answers as the Go package:
+blob through a file mapping — or, for one that is not a local file, through a
+read function (`mskblob_open_reader`, `MskBlobOpenReader`), the counterpart of
+Go's `OpenReaderAt` — and give the same answers as the Go package:
 header, entries, exact and wildcard lookup, bounded sequential reads, crc32
 checks, extraction and nested blobs.
 
@@ -944,7 +1255,12 @@ workflow refuses a tag whose committed documents are stale.
 `go test -short ./...` skips the one test that writes a large blob (about 250 MiB
 of temporary files).
 
-The C and Harbour readers have no automated tests. `capi/test_hbmskblob.prg` is a
+`cmd/mskblob-cluster` is a module of its own and is not reached by the commands above:
+its tests run from its folder, `cd cmd/mskblob-cluster && go test .`, and take a C
+compiler in the `PATH`, since it is built with cgo.
+
+The C and Harbour readers have no automated tests.
+ `capi/test_hbmskblob.prg` is a
 program to build with `hbmk2` and run against a blob; see
 [`capi/README.md`](capi/README.md).
 

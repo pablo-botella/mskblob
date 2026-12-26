@@ -17,7 +17,8 @@ BLOCK A — header (64 bytes)
   8   count       uint32  number of index entries
   12  dataCRC     uint32  crc32(IEEE) of block D
   16  dataOffset  uint32  absolute offset where block D begins
-  20  reserved    pad to 64
+  20  time        uint64  the blob's date, Unix seconds (UTC) — optional: 0 = none
+  28  reserved    pad to 64
 
 BLOCK B — id (64 bytes)
   guid ASCII, zero-padded — the sync token

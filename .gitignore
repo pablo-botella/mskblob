@@ -6,8 +6,14 @@
 .hbmk/
 # the same binaries where they carry no extension
 /mskblob
+/mskblob-cluster
+/cmd/mskblob-cluster/mskblob-cluster
 /capi/mskblob-c
 /capi/test_hbmskblob
+/capi/test_mskblob
 go.work
 go.work.sum
 __publish.bat
+# internal notes and drafts
+.doc/
+.private/

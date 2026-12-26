@@ -4,10 +4,11 @@
 //
 // A patch is an ordinary blob. Besides those bytes it carries one control entry,
 // at the fixed key [ControlKey] and flagged mskblobpatch,nomux: a JSON document
-// naming A and B (the guid and the sha256 of each file) and describing every
-// entry of B — its names, flags and mime, and where its bytes come from: from A,
-// found by crc32 + size, or from the patch itself. Names, flags and mime always
-// come from B, so an entry that only changed those travels as a reference.
+// naming A and B (the guid and the sha256 of each file), giving B's date when it
+// has one, and describing every entry of B — its names, flags and mime, and where
+// its bytes come from: from A, found by crc32 + size, or from the patch itself.
+// Names, flags and mime always come from B, so an entry that only changed those
+// travels as a reference.
 //
 // Entries are compared whole: change one byte and the entry travels entire,
 // nested blobs included — they are entries like any other. What A has and B does
@@ -28,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/pablo-botella/mskblob"
 )
@@ -49,7 +51,10 @@ type control struct {
 	From   blobRef `json:"from"`   // the old blob the patch applies to
 	To     blobRef `json:"to"`     // the blob it rebuilds
 	NoCase bool    `json:"nocase"` // the rebuilt blob's case rule
-	Items  []entry `json:"items"`  // every entry of the rebuilt blob
+	// Time is the rebuilt blob's date as its header stores it — Unix seconds —
+	// and absent when it has none. Without it Apply would rebuild another file.
+	Time  int64   `json:"time,omitempty"`
+	Items []entry `json:"items"` // every entry of the rebuilt blob
 }
 
 type blobRef struct {
@@ -109,6 +114,9 @@ func Diff(oldPath, newPath, outPath string, opts Options) (string, error) {
 		From:   blobRef{ID: a.Header().ID, SHA256: aSum},
 		To:     blobRef{ID: b.Header().ID, SHA256: bSum},
 		NoCase: b.Header().NoCase,
+	}
+	if t := b.Header().Time; !t.IsZero() {
+		ctl.Time = t.Unix()
 	}
 	var items []mskblob.Item
 	data := map[content]string{} // content already carried → its data key
@@ -205,7 +213,11 @@ func Apply(oldPath, patchPath, outPath string) error {
 	name := tmp.Name()
 	tmp.Close()
 	defer os.Remove(name) // a no-op once renamed
-	if _, err := mskblob.Write(name, items, mskblob.Options{ID: ctl.To.ID, NoCase: ctl.NoCase}); err != nil {
+	var when time.Time    // zero: the target carries no date
+	if ctl.Time != 0 {
+		when = time.Unix(ctl.Time, 0).UTC()
+	}
+	if _, err := mskblob.Write(name, items, mskblob.Options{ID: ctl.To.ID, NoCase: ctl.NoCase, Time: when}); err != nil {
 		return err
 	}
 	if sum, err := fileSHA256(name); err != nil {

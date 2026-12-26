@@ -27,7 +27,8 @@
 //	  8   count       uint32  number of index entries
 //	  12  dataCRC     uint32  crc32(IEEE) of block D
 //	  16  dataOffset  uint32  absolute offset where block D begins
-//	  20  reserved    pad to 64
+//	  20  time        uint64  the blob's date, Unix seconds (UTC) — OPTIONAL: 0 = none
+//	  28  reserved    pad to 64
 //	BLOCK B — id (64 bytes): guid ASCII, zero-padded (the sync token)
 //	BLOCK C — index (count entries, each 16-byte aligned):
 //	  entrysize uint32   total bytes of this entry (incl. itself + pad)
@@ -61,6 +62,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -68,6 +70,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -290,12 +293,17 @@ type Manifest struct {
 	Count     uint32
 	DataCRC32 uint32
 	NoCase    bool
-	Items     []Item
+	// Time is the blob's date, optional like [Options.Time]: the zero value
+	// means the blob carries none. In JSON it is "time", an RFC 3339 string in
+	// UTC, left out when there is none.
+	Time  time.Time
+	Items []Item
 }
 
 // MarshalJSON renders the manifest header (DataCRC32 as a hex string) plus items.
 // The header is always present (id, count and nocase are emitted even when empty,
-// so the shape is consistent); version/dataCRC32 appear only once a blob is built.
+// so the shape is consistent); version/dataCRC32 appear only once a blob is built,
+// and time only when the blob has one.
 func (m Manifest) MarshalJSON() ([]byte, error) {
 	o := struct {
 		ID        string `json:"id"`
@@ -303,28 +311,41 @@ func (m Manifest) MarshalJSON() ([]byte, error) {
 		Count     uint32 `json:"count"`
 		DataCRC32 string `json:"dataCRC32,omitempty"`
 		NoCase    bool   `json:"nocase"`
+		Time      string `json:"time,omitempty"`
 		Items     []Item `json:"items"`
 	}{ID: m.ID, Version: m.Version, Count: m.Count, NoCase: m.NoCase, Items: m.Items}
 	if m.DataCRC32 != 0 {
 		o.DataCRC32 = hx(m.DataCRC32)
 	}
+	if !m.Time.IsZero() {
+		o.Time = m.Time.UTC().Truncate(time.Second).Format(time.RFC3339)
+	}
 	return json.Marshal(o)
 }
 
-// UnmarshalJSON reads the declarative header (id, nocase) and items, plus
+// UnmarshalJSON reads the declarative header (id, nocase, time) and items, plus
 // DataCRC32 (kept as an expected value a caller can check a rebuild against);
-// version and count are ignored.
+// version and count are ignored. A time that is not RFC 3339 is an error.
 func (m *Manifest) UnmarshalJSON(b []byte) error {
 	var in struct {
 		ID        string `json:"id"`
 		DataCRC32 string `json:"dataCRC32"`
 		NoCase    bool   `json:"nocase"`
+		Time      string `json:"time"`
 		Items     []Item `json:"items"`
 	}
 	if err := json.Unmarshal(b, &in); err != nil {
 		return err
 	}
 	m.ID, m.NoCase, m.Items = in.ID, in.NoCase, in.Items
+	m.Time = time.Time{}
+	if s := strings.TrimSpace(in.Time); s != "" {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return fmt.Errorf("mskblob: manifest time %q is not RFC 3339 (like 2006-01-02T15:04:05Z)", s)
+		}
+		m.Time = t.UTC()
+	}
 	if s := strings.TrimSpace(in.DataCRC32); s != "" {
 		if v, err := strconv.ParseUint(s, 0, 32); err == nil {
 			m.DataCRC32 = uint32(v)
@@ -432,7 +453,7 @@ func matchAny(name, patterns string) bool {
 // (see the package-level [Write] for the mechanics). When the manifest had no id,
 // the freshly generated one is stored back on m.
 func (m *Manifest) Write(path string) (string, error) {
-	id, err := Write(path, m.Items, Options{ID: m.ID, NoCase: m.NoCase})
+	id, err := Write(path, m.Items, Options{ID: m.ID, NoCase: m.NoCase, Time: m.Time})
 	if err == nil {
 		m.ID = id
 	}
@@ -450,6 +471,12 @@ type Options struct {
 	// empty ID every write mints a fresh guid, so there is nothing to compare and
 	// the build proceeds normally.
 	SkipUnchanged bool
+	// Time is the blob's date, stored in its header to the second. It is
+	// optional and never taken from the clock: left zero the blob carries no
+	// date and is, byte for byte, what it was before the field existed. A date
+	// is part of the blob's bytes, so writing the same items with another one
+	// gives another file. It must be later than 1970-01-01T00:00:00Z.
+	Time time.Time
 }
 
 // Header is a blob's metadata (blocks A + B).
@@ -459,7 +486,24 @@ type Header struct {
 	Count     uint32
 	DataCRC32 uint32
 	DataSize  int64
-	NoCase    bool // URL/Key lookups fold case
+	NoCase    bool      // URL/Key lookups fold case
+	Time      time.Time // the blob's date (UTC, whole seconds); zero when it carries none
+}
+
+// unixTime is the header's representation of a date: Unix seconds, 0 for none.
+func unixTime(t time.Time) uint64 {
+	if t.IsZero() {
+		return 0
+	}
+	return uint64(t.Unix())
+}
+
+// fromUnixTime is the reverse of unixTime.
+func fromUnixTime(sec uint64) time.Time {
+	if sec == 0 {
+		return time.Time{}
+	}
+	return time.Unix(int64(sec), 0).UTC()
 }
 
 // NewID returns a random RFC-4122 v4 GUID, the default blob id.
@@ -493,10 +537,49 @@ func entryBytes(key, url, filename, mime string) int {
 // ignored. With Options.SkipUnchanged and a pinned Options.ID, Write is a no-op
 // (returning that id, no Src read) when path already holds a blob with that id.
 func Write(path string, items []Item, opts Options) (string, error) {
+	return write(path, nil, items, opts)
+}
+
+// Target is where [WriteTo] writes a blob: something written in order, whose
+// beginning can be written again at the end. An *os.File is one.
+type Target interface {
+	io.Writer
+	io.WriterAt
+}
+
+// WriteTo packs items into a blob written to w, the way [Write] does to a file,
+// and returns its header. The items' bytes are written first, each read once,
+// and the header and the index — which say their sizes and checksums — last, at
+// the beginning: w must still take those [HeadSize] bytes then. If it fails, what
+// was written to w is not a blob. Options.SkipUnchanged means nothing here.
+func WriteTo(w Target, items []Item, opts Options) (Header, error) {
+	var h Header
+	_, err := write("", &target{w: w, h: &h}, items, opts)
+	return h, err
+}
+
+// HeadSize is how many bytes a blob of these items has before its data: the
+// header and the index, which are the last to be written.
+func HeadSize(items []Item) int64 {
+	n := int64(metaSize)
+	for _, in := range items {
+		n += int64(entryBytes(in.Key, in.URL, in.Filename, in.Mime))
+	}
+	return n
+}
+
+// target is what write writes to when it is not a file of its own.
+type target struct {
+	w Target
+	h *Header
+}
+
+// write is Write when to is nil, and WriteTo otherwise.
+func write(path string, to *target, items []Item, opts Options) (string, error) {
 	// SkipUnchanged with a pinned id: if the target already carries that id the
 	// bytes are the same by contract, so skip the whole pack — no Src is read. Only
 	// a cheap 128-byte header read. An empty id has no stable identity to compare.
-	if opts.SkipUnchanged && opts.ID != "" {
+	if to == nil && opts.SkipUnchanged && opts.ID != "" {
 		if h, err := ReadHeader(path); err == nil && h.ID == opts.ID {
 			return opts.ID, nil
 		}
@@ -510,6 +593,10 @@ func Write(path string, items []Item, opts Options) (string, error) {
 	}
 	if len(id) > guidSize {
 		return "", fmt.Errorf("mskblob: id too long (%d bytes, max %d): %q", len(id), guidSize, id)
+	}
+	// 0 in the header means "no date", so the epoch itself cannot be stored.
+	if !opts.Time.IsZero() && opts.Time.Unix() <= 0 {
+		return "", fmt.Errorf("mskblob: time %s is not later than 1970-01-01T00:00:00Z", opts.Time.UTC().Format(time.RFC3339))
 	}
 
 	sorted := append([]Item(nil), items...)
@@ -584,7 +671,7 @@ func Write(path string, items []Item, opts Options) (string, error) {
 	// a different spelling of the same file is caught too. Checked before anything
 	// is created: the existing file is left untouched. An item read from Content
 	// cannot be checked this way — not reading from the output is up to the caller.
-	if out, err := os.Stat(path); err == nil {
+	if out, err := os.Stat(path); to == nil && err == nil {
 		for _, in := range sorted {
 			if in.Content != nil {
 				continue
@@ -595,17 +682,29 @@ func Write(path string, items []Item, opts Options) (string, error) {
 		}
 	}
 
-	indexLen := 0
+	// The header says where the data begins in 32 bits, so the index has to end
+	// before 4 GiB. Checked before anything is created: past it the offset would wrap
+	// and the blob would be written broken, without a word.
+	indexLen := uint64(0)
 	for _, in := range sorted {
-		indexLen += entryBytes(in.Key, in.URL, in.Filename, in.Mime)
+		indexLen += uint64(entryBytes(in.Key, in.URL, in.Filename, in.Mime))
 	}
-	dataOffset := metaSize + indexLen
+	if metaSize+indexLen > math.MaxUint32 {
+		return "", fmt.Errorf("mskblob: the index of %d items takes %d bytes: header and index together must fit in 4 GiB", len(sorted), indexLen)
+	}
+	dataOffset := int(metaSize + indexLen)
 
-	f, err := os.Create(path)
-	if err != nil {
-		return "", fmt.Errorf("mskblob: creating %s: %w", path, err)
+	var f Target
+	if to != nil {
+		f = to.w
+	} else {
+		file, err := os.Create(path)
+		if err != nil {
+			return "", fmt.Errorf("mskblob: creating %s: %w", path, err)
+		}
+		defer file.Close()
+		f = file
 	}
-	defer f.Close()
 
 	if _, err := f.Write(make([]byte, dataOffset)); err != nil {
 		return "", fmt.Errorf("mskblob: reserving header: %w", err)
@@ -625,6 +724,7 @@ func Write(path string, items []Item, opts Options) (string, error) {
 	binary.LittleEndian.PutUint32(a[8:12], uint32(len(packed)))
 	binary.LittleEndian.PutUint32(a[12:16], dataCRC)
 	binary.LittleEndian.PutUint32(a[16:20], uint32(dataOffset))
+	binary.LittleEndian.PutUint64(a[20:28], unixTime(opts.Time)) // 0 when there is none
 	if _, err := f.WriteAt(a[:], 0); err != nil {
 		return "", fmt.Errorf("mskblob: writing header: %w", err)
 	}
@@ -657,6 +757,16 @@ func Write(path string, items []Item, opts Options) (string, error) {
 	}
 	if _, err := f.WriteAt(idxBuf, metaSize); err != nil {
 		return "", fmt.Errorf("mskblob: writing index: %w", err)
+	}
+	if to != nil {
+		dataSize := int64(0)
+		for _, e := range packed {
+			dataSize += int64(e.Size)
+		}
+		*to.h = Header{
+			Version: version, ID: id, Count: uint32(len(packed)), DataCRC32: dataCRC,
+			DataSize: dataSize, NoCase: opts.NoCase, Time: fromUnixTime(unixTime(opts.Time)),
+		}
 	}
 	return id, nil
 }
@@ -693,23 +803,28 @@ func pack(w io.Writer, sorted []Item, base uint64) (out []Item, dataCRC uint32, 
 	return out, dataHash.Sum32(), nil
 }
 
-func readMeta(r io.ReaderAt) (id string, count, dataCRC, dataOffset uint32, nocase bool, err error) {
+// readMeta reads blocks A and B. The Header it returns lacks DataSize, which
+// depends on the size of what r reads from; dataOffset is returned for that.
+func readMeta(r io.ReaderAt) (h Header, dataOffset uint32, err error) {
 	var m [metaSize]byte
 	if _, err := r.ReadAt(m[:], 0); err != nil {
-		return "", 0, 0, 0, false, fmt.Errorf("mskblob: reading header: %w", err)
+		return Header{}, 0, fmt.Errorf("mskblob: reading header: %w", err)
 	}
 	if string(m[0:4]) != magic {
-		return "", 0, 0, 0, false, fmt.Errorf("mskblob: bad magic %q", m[0:4])
+		return Header{}, 0, fmt.Errorf("mskblob: bad magic %q", m[0:4])
 	}
 	if m[4] != version {
-		return "", 0, 0, 0, false, fmt.Errorf("mskblob: unsupported version %d", m[4])
+		return Header{}, 0, fmt.Errorf("mskblob: unsupported version %d", m[4])
 	}
-	nocase = m[5]&flagNoCase != 0
-	count = binary.LittleEndian.Uint32(m[8:12])
-	dataCRC = binary.LittleEndian.Uint32(m[12:16])
-	dataOffset = binary.LittleEndian.Uint32(m[16:20])
-	id = strings.TrimRight(string(m[hdrSize:metaSize]), "\x00")
-	return id, count, dataCRC, dataOffset, nocase, nil
+	h = Header{
+		Version:   version,
+		ID:        strings.TrimRight(string(m[hdrSize:metaSize]), "\x00"),
+		Count:     binary.LittleEndian.Uint32(m[8:12]),
+		DataCRC32: binary.LittleEndian.Uint32(m[12:16]),
+		NoCase:    m[5]&flagNoCase != 0,
+		Time:      fromUnixTime(binary.LittleEndian.Uint64(m[20:28])),
+	}
+	return h, binary.LittleEndian.Uint32(m[16:20]), nil
 }
 
 func readIndex(r io.ReaderAt, count, dataOffset uint32) ([]Item, error) {
@@ -779,7 +894,7 @@ func ReadHeader(path string) (Header, error) {
 		return Header{}, err
 	}
 	defer f.Close()
-	id, count, dataCRC, dataOffset, nocase, err := readMeta(f)
+	h, dataOffset, err := readMeta(f)
 	if err != nil {
 		return Header{}, err
 	}
@@ -787,7 +902,23 @@ func ReadHeader(path string) (Header, error) {
 	if err != nil {
 		return Header{}, err
 	}
-	return Header{Version: version, ID: id, Count: count, DataCRC32: dataCRC, DataSize: fi.Size() - int64(dataOffset), NoCase: nocase}, nil
+	h.DataSize = fi.Size() - int64(dataOffset)
+	return h, nil
+}
+
+// ReadHeaderAt is [ReadHeader] for a blob that is not a local file: r reads it from
+// wherever it is and size is its length, as in [OpenReaderAt]. Only the header is
+// read, never the index.
+func ReadHeaderAt(r io.ReaderAt, size int64) (Header, error) {
+	h, dataOffset, err := readMeta(r)
+	if err != nil {
+		return Header{}, err
+	}
+	if int64(dataOffset) > size {
+		return Header{}, fmt.Errorf("mskblob: truncated: the data begins at byte %d of %d", dataOffset, size)
+	}
+	h.DataSize = size - int64(dataOffset)
+	return h, nil
 }
 
 // ErrClosed is returned by a read on a blob whose descriptor is already closed —
@@ -798,8 +929,13 @@ var ErrClosed = errors.New("mskblob: blob is closed")
 // opened, plus the flag every read consults. Nested blobs read through it over
 // their own section, so closing the root makes the entire subtree fail with
 // [ErrClosed] instead of reading from a freed — and possibly reused — descriptor.
+//
+// The origin is a file the root opened itself ([Open]) or a reader handed in
+// ([OpenReaderAt]). Only the first is the blob's to close: c is nil for the
+// second, which stays its caller's.
 type source struct {
-	f      *os.File
+	r      io.ReaderAt
+	c      io.Closer // what Close releases; nil when the origin is not ours
 	closed atomic.Bool
 }
 
@@ -807,20 +943,21 @@ func (s *source) ReadAt(p []byte, off int64) (int, error) {
 	if s.closed.Load() {
 		return 0, ErrClosed
 	}
-	return s.f.ReadAt(p, off)
+	return s.r.ReadAt(p, off)
 }
 
-// Close closes the descriptor once; further calls are no-ops.
+// Close marks the tree closed and releases the origin when it is ours, once;
+// further calls are no-ops.
 func (s *source) Close() error {
-	if s.closed.Swap(true) {
+	if s.closed.Swap(true) || s.c == nil {
 		return nil
 	}
-	return s.f.Close()
+	return s.c.Close()
 }
 
 // Blob is an opened, indexed blob ready to serve. It is either a root — opened
-// from a file, which it owns — or one nested inside another, read in place over
-// its own section of the parent.
+// from a file, which it owns, or over a reader, which it does not — or one nested
+// inside another, read in place over its own section of the parent.
 type Blob struct {
 	src    *source     // the descriptor, shared by the whole tree
 	r      io.ReaderAt // this blob's own zero: the source, or a section of the parent
@@ -851,11 +988,50 @@ func Open(path string) (*Blob, error) {
 		f.Close()
 		return nil, err
 	}
-	src := &source{f: f}
+	src := &source{r: f, c: f}
 	b, err := newBlob(src, src, fi.Size(), true)
 	if err != nil {
 		f.Close()
 		return nil, err
+	}
+	return b, nil
+}
+
+// OpenReaderAt opens a blob that is not a local file: r reads it from wherever it
+// lives — memory, a database, an object store asked for byte ranges — and size is
+// its length in bytes, which a reader cannot tell by itself. The blob then behaves
+// like one from [Open], nested blobs included.
+//
+// Opening reads twice: the 128-byte header, then the whole index in one piece.
+// After that every entry is read on demand, at its own offset — [Blob.Bytes] in
+// one read, [Blob.Reader] in as many as its consumer makes — so over a slow origin
+// it is r's business to buffer or to read ahead. r must be safe for concurrent use
+// if the blob is, as when it is served.
+//
+// r stays the caller's: [Blob.Close] does not close it. It does end the blob —
+// any later read on it, or on a blob nested in it, returns [ErrClosed] — so r can
+// be released safely afterwards.
+func OpenReaderAt(r io.ReaderAt, size int64) (*Blob, error) {
+	if r == nil {
+		return nil, errors.New("mskblob: nil reader")
+	}
+	if size < metaSize {
+		return nil, fmt.Errorf("mskblob: %d bytes is too short for a blob (the header alone is %d)", size, metaSize)
+	}
+	src := &source{r: r}
+	return newBlob(src, src, size, true)
+}
+
+// LoadReaderAt is [OpenReaderAt] plus the guid check of [Load]: when expectID is
+// non-empty, a blob with another id is rejected.
+func LoadReaderAt(r io.ReaderAt, size int64, expectID string) (*Blob, error) {
+	b, err := OpenReaderAt(r, size)
+	if err != nil {
+		return nil, err
+	}
+	if expectID != "" && b.hdr.ID != expectID {
+		b.Close()
+		return nil, fmt.Errorf("mskblob: id mismatch (found %s, expected %s)", b.hdr.ID, expectID)
 	}
 	return b, nil
 }
@@ -865,11 +1041,18 @@ func Open(path string) (*Blob, error) {
 // offset read is relative to r's own zero, which is what lets a nested blob be
 // parsed in place: it never learns where it sits.
 func newBlob(src *source, r io.ReaderAt, size int64, owns bool) (*Blob, error) {
-	id, count, dataCRC, dataOffset, nocase, err := readMeta(r)
+	hdr, dataOffset, err := readMeta(r)
 	if err != nil {
 		return nil, err
 	}
-	items, err := readIndex(r, count, dataOffset)
+	// Checked before the index is read: a header pointing past the end must not
+	// decide how much is allocated and asked of r.
+	if int64(dataOffset) > size {
+		return nil, fmt.Errorf("mskblob: truncated: the data begins at byte %d of %d", dataOffset, size)
+	}
+	hdr.DataSize = size - int64(dataOffset)
+	nocase := hdr.NoCase
+	items, err := readIndex(r, hdr.Count, dataOffset)
 	if err != nil {
 		return nil, err
 	}
@@ -898,7 +1081,7 @@ func newBlob(src *source, r io.ReaderAt, size int64, owns bool) (*Blob, error) {
 		src:    src,
 		r:      r,
 		owns:   owns,
-		hdr:    Header{Version: version, ID: id, Count: count, DataCRC32: dataCRC, DataSize: size - int64(dataOffset), NoCase: nocase},
+		hdr:    hdr,
 		byURL:  byURL,
 		byKey:  byKey,
 		items:  items,
@@ -980,6 +1163,7 @@ func (b *Blob) Manifest() Manifest {
 		Count:     b.hdr.Count,
 		DataCRC32: b.hdr.DataCRC32,
 		NoCase:    b.hdr.NoCase,
+		Time:      b.hdr.Time,
 		Items:     b.items,
 	}
 }
@@ -1022,8 +1206,10 @@ func (b *Blob) Reader(it *Item) *io.SectionReader {
 
 // Close releases the descriptor the root blob opened, and with it the whole tree:
 // a later read on this blob or on any blob nested inside it returns [ErrClosed]
-// rather than hitting a freed descriptor. On a nested blob it is a no-op — it
-// owns nothing, the lifetime belongs to the root.
+// rather than hitting a freed descriptor. A root opened with [OpenReaderAt] ends
+// the same way, but the reader it was given is left open: that one is the
+// caller's. On a nested blob it is a no-op — it owns nothing, the lifetime
+// belongs to the root.
 func (b *Blob) Close() error {
 	if !b.owns {
 		return nil
@@ -1054,9 +1240,13 @@ type Middleware func(w http.ResponseWriter, r *http.Request, it *Item) int
 // not routed at all: it counts as absent, for mw as much as for the default
 // serving — reach it by key instead. mw returns:
 //   - [DispatchAuto] (0): the blob serves it — but the default handler serves
-//     ONLY static entries (streamed lazily, ETag = crc32, If-None-Match → 304,
-//     Content-Type = the one mw already set on w, else the entry's Mime, else
-//     by the URL's extension — so mw overrides the type just by setting it).
+//     ONLY static entries, through [http.ServeContent]: streamed lazily from the
+//     file, with Content-Length, HEAD, byte ranges (Range → 206, If-Range) and
+//     ETag = crc32 (If-None-Match → 304). Content-Type = the one mw already set
+//     on w, else the entry's Mime, else by the URL's extension — so mw overrides
+//     the type just by setting it. Last-Modified is not sent unless mw (or a
+//     handler wrapped around this one) set it on w: then it is honoured, and
+//     If-Modified-Since with it — the blob's own date is [Header.Time].
 //     Anything else (template, response, or an absent URL) is treated as if it
 //     weren't there → 404. Serve those from the middleware. A nil mw is always auto.
 //   - [DispatchDone] (1): mw already wrote the response; nothing more is done.
@@ -1079,12 +1269,7 @@ func (b *Blob) Handler(base string, mw Middleware) http.Handler {
 				http.NotFound(w, r) // not static → as if it weren't there
 				return
 			}
-			etag := `"` + strconv.FormatUint(uint64(it.CRC32), 16) + `"`
-			w.Header().Set("ETag", etag)
-			if r.Header.Get("If-None-Match") == etag {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
+			w.Header().Set("ETag", `"`+strconv.FormatUint(uint64(it.CRC32), 16)+`"`)
 			// A Content-Type the middleware (or a handler wrapped around this
 			// one) already set is left alone: that is the hook to override it.
 			if w.Header().Get("Content-Type") == "" {
@@ -1094,28 +1279,47 @@ func (b *Blob) Handler(base string, mw Middleware) http.Handler {
 				}
 				w.Header().Set("Content-Type", ct)
 			}
-			io.Copy(w, b.Reader(it))
+			// A Last-Modified set the same way is the date to serve with; none
+			// is sent otherwise, and validation stays on the ETag.
+			var mod time.Time
+			if lm := w.Header().Get("Last-Modified"); lm != "" {
+				mod, _ = http.ParseTime(lm)
+			}
+			// The type is already set, so the name is not needed to guess it.
+			http.ServeContent(w, r, "", mod, b.Reader(it))
 		default:
 			http.Error(w, http.StatusText(code), code)
 		}
 	})
 }
 
-// MimeByExt maps a path's extension to a Content-Type, matching miniskin's
-// static guessMime criterion. It is what an entry with no [Item.Mime] is served
-// with.
+// MimeByExt maps a path's extension, in any case, to a Content-Type. It is what
+// an entry with no [Item.Mime] is served with. The table is fixed, never the
+// system's, so a blob is served with the same types on every machine; an
+// extension it does not know gives application/octet-stream. Text types that
+// carry a charset assume UTF-8: declare the mime of an entry that is not.
 func MimeByExt(name string) string {
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".html":
+	// text and data
+	case ".html", ".htm":
 		return "text/html; charset=utf-8"
 	case ".css":
 		return "text/css; charset=utf-8"
-	case ".js":
+	case ".js", ".mjs":
 		return "application/javascript"
-	case ".json":
+	case ".json", ".map":
 		return "application/json"
-	case ".ttf":
-		return "application/octet-stream"
+	case ".webmanifest":
+		return "application/manifest+json"
+	case ".xml":
+		return "application/xml"
+	case ".txt":
+		return "text/plain; charset=utf-8"
+	case ".md":
+		return "text/markdown; charset=utf-8"
+	case ".csv":
+		return "text/csv; charset=utf-8"
+	// images
 	case ".ico":
 		return "image/x-icon"
 	case ".png":
@@ -1124,6 +1328,43 @@ func MimeByExt(name string) string {
 		return "image/jpeg"
 	case ".svg":
 		return "image/svg+xml"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".avif":
+		return "image/avif"
+	case ".bmp":
+		return "image/bmp"
+	// fonts
+	case ".ttf":
+		return "font/ttf"
+	case ".woff":
+		return "font/woff"
+	case ".woff2":
+		return "font/woff2"
+	case ".otf":
+		return "font/otf"
+	case ".eot":
+		return "application/vnd.ms-fontobject"
+	// audio and video
+	case ".mp3":
+		return "audio/mpeg"
+	case ".wav":
+		return "audio/wav"
+	case ".ogg":
+		return "audio/ogg"
+	case ".mp4":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	// the rest
+	case ".pdf":
+		return "application/pdf"
+	case ".wasm":
+		return "application/wasm"
+	case ".zip":
+		return "application/zip"
 	default:
 		return "application/octet-stream"
 	}

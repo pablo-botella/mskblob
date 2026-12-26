@@ -32,8 +32,9 @@ err = mskpatch.Apply("site-v1.blob", "v1-to-v2.blob", "site-v2.blob")
 
 **A patch is an ordinary blob.** Besides the new bytes it carries one control entry,
 at the fixed key `ControlKey` and flagged `mskblobpatch,nomux` — key-only, never
-served. It names A and B (the guid and the sha256 of each file) and describes every
-entry of B: its names, flags and mime, and where its bytes come from.
+served. It names A and B (the guid and the sha256 of each file), gives B's date when
+it has one, and describes every entry of B: its names, flags and mime, and where its
+bytes come from. The patch blob itself carries no date.
 
 **Entries are compared by content.** An entry of B whose bytes A already has (same
 crc32 and size) travels as a reference, whatever its url, key, flags or mime were in A —

@@ -46,7 +46,10 @@ One JSON shape is used everywhere — `create` reads it; `manifest`, `dump` and
 - **Header** — `id`, `count` and `nocase` are always present (the shape is
   consistent even for a freshly-scanned manifest); `version`/`dataCRC32` appear only
   once a blob is built. `id` and `nocase` are read on build (id pins the guid,
-  `nocase` marks the blob case-insensitive); `count` is recomputed.
+  `nocase` marks the blob case-insensitive); `count` is recomputed. `time` — the
+  blob's date, RFC 3339 (`"2026-12-11T10:30:05Z"`) — is optional and read on build;
+  it is emitted only for a blob that has one, always in UTC and to the second.
+  Absent = the blob carries no date (nothing is taken from the clock).
 - **Computed** (`crc32`, `sizeLow`/`sizeHigh`, `offsetLow`/`offsetHigh`, plus
   `version`, `count`, `dataCRC32`) — emitted for inspection and **ignored on build**
   (recomputed from the bytes). Fixed-width 32-bit hex strings; 64-bit size/offset
@@ -57,7 +60,8 @@ One JSON shape is used everywhere — `create` reads it; `manifest`, `dump` and
 ```
 BLOCK A — header (64 bytes)
   0  magic "MSPK" · 4 version u8 · 5 flags u8 (bit 0x01 = case-insensitive lookup) · 6 reserved[2]
-  8  count u32 · 12 dataCRC u32 (crc32 of block D) · 16 dataOffset u32 · pad→64
+  8  count u32 · 12 dataCRC u32 (crc32 of block D) · 16 dataOffset u32
+  20 time u64 (the blob's date, Unix seconds UTC; 0 = none — what every blob without one has) · pad→64
 BLOCK B — id (64 bytes): guid ASCII, zero-padded (the sync token)
 BLOCK C — index (count entries, each padded to a 16-byte boundary)
   entrysize u32 · key\0 · size u64 · crc32 u32 · restype i32 · url\0 · filename\0 · [mime\0] · pad→16

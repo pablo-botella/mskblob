@@ -32,6 +32,10 @@ id, err := m.Write("dist/img.blob")       // packs everything, returns the id
 - Items are written in `(URL, Key)` order, so the data and its CRC are reproducible;
   only the GUID varies unless pinned. The package-level `Write(path, items, opts)` is
   the same one shot without the builder.
+- `WriteTo(w, items, opts) (Header, error)` writes the same bytes to a `Target`
+  (`io.Writer` + `io.WriterAt`: an `*os.File`, an `msks3.Writer`) instead of a path: data
+  first, then header and index at offset 0 — the first `HeadSize(items)` bytes.
+  `SkipUnchanged` does not apply. Header plus index must fit in 4 GiB or writing is refused.
 - **Case-insensitive blobs:** set `Manifest.NoCase` / `Options.NoCase` (or
   `FolderOptions.NoCase` to also fold the scan globs). It records a header flag and
   makes runtime `GetByURL`/`GetByKey` fold case; `Header.NoCase` reports it. Default
@@ -43,6 +47,12 @@ id, err := m.Write("dist/img.blob")       // packs everything, returns the id
   an empty id there's no stable identity to compare, so the write proceeds. Use
   `Load`/`ReadHeader` to *check* an id; `SkipUnchanged` *acts* on that check to spare
   the pack in build loops that touch the same blob repeatedly.
+- **Date a blob:** `Options.Time` (or `Manifest.Time`, `"time"` in JSON as RFC 3339).
+  Optional and **never taken from the clock**: zero = no date, and the blob is byte
+  for byte what it was before the field existed, so writes stay reproducible. Given,
+  it is stored in the header to the second (UTC) and is part of the bytes — another
+  date is another file. Must be later than 1970-01-01T00:00:00Z. Read it back as
+  `Header.Time` (zero when none); a nested blob has its own.
 
 ### Open
 
@@ -50,7 +60,19 @@ id, err := m.Write("dist/img.blob")       // packs everything, returns the id
 b, err := mskblob.Open(path)              // open + read index
 b, err := mskblob.Load(path, expectID)    // Open + verify GUID when expectID != ""
 h, err := mskblob.ReadHeader(path)        // cheap: 128-byte header only (cache checks)
+
+b, err := mskblob.OpenReaderAt(r, size)            // a blob that is not a local file
+h, err := mskblob.ReadHeaderAt(r, size)            // its header only, never the index
+
+b, err := mskblob.LoadReaderAt(r, size, expectID)  // + verify GUID
 ```
+
+`OpenReaderAt` takes any `io.ReaderAt` (memory, a database, an object store read
+by byte ranges) plus the blob's total `size`. Opening = **2 reads** (header, then the
+whole index); entries are read on demand at their offsets (`Bytes` = 1 read; a range
+request reads only its part), so buffering over a slow origin belongs in `r`. `r`
+must be concurrency-safe if the blob is served. **`Close` never closes `r`** — it only
+ends the blob (later reads → `ErrClosed`, nested blobs too).
 
 ### Nested blobs (a blob inside a blob)
 
@@ -100,10 +122,15 @@ func (b *Blob) Handler(base string, mw Middleware) http.Handler
 `Handler` is a **sub-mux**: register only the base on your own mux
 (`yourMux.Handle(base, b.Handler(base, mw))`) and it routes the rest by relative
 URL. The **default** (`mw == nil`) serves **only static** entries — streamed
-lazily, `ETag` = crc32, `If-None-Match` → 304, `Content-Type` = the entry's `Mime`,
-else by extension (`MimeByExt`: unknown extensions give `application/octet-stream`) — but a
+lazily through `http.ServeContent` (`Content-Length`, `HEAD`, byte ranges: `Range` → 206,
+`If-Range`, 416), `ETag` = crc32, `If-None-Match` → 304, `Content-Type` = the entry's `Mime`,
+else by extension (`MimeByExt`: a fixed table of the usual web files — text, images, fonts, audio,
+video, pdf, wasm, zip; anything else gives `application/octet-stream`) — but a
 `Content-Type` already set on the response is kept, so a middleware that returns
-`DispatchAuto` (or a handler wrapped around this one) overrides the type just by setting it; anything
+`DispatchAuto` (or a handler wrapped around this one) overrides the type just by setting it.
+`Last-Modified` works the same way and is **not sent by default**: set it on the response
+(`b.Header().Time.Format(http.TimeFormat)` for the blob's date) and the handler serves with
+it and answers `If-Modified-Since`. Anything
 else (template, response, or an absent URL) is treated as if it weren't there → 404.
 An entry flagged `Nomux` is **never routed**: the handler takes it for absent — the
 middleware gets `nil` too — so it is reachable only by key.

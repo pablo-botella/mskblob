@@ -21,6 +21,7 @@
 #define MSKBLOB_HDR_NOCASE     4
 #define MSKBLOB_HDR_DATACRC    5
 #define MSKBLOB_HDR_DATASIZE   6
+#define MSKBLOB_HDR_TIME       7   /* Unix seconds, UTC; 0 when the blob carries no date */
 
 /* Resource-type flags. */
 #define MSKBLOB_STATIC         0x0001
