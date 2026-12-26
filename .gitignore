@@ -17,3 +17,5 @@ __publish.bat
 # internal notes and drafts
 .doc/
 .private/
+# mskblob-cluster lives in its own repository
+/cmd/mskblob-cluster/

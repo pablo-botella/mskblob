@@ -1004,14 +1004,14 @@ from, checks the result's sha256, and leaves `-out` untouched on any failure.
 
 ### `mskblob-cluster` — many blobs as one tree of files
 
-A second command, [`cmd/mskblob-cluster`](https://github.com/pablo-botella/mskblob/tree/main/cmd/mskblob-cluster#readme)
+A second command, [`mskblob-cluster`](https://github.com/pablo-botella/mskblob-cluster#readme)
 , takes a JSON file of
 routes, each one read from a blob on disk or in an S3-compatible store, and serves
 and queries them all as one tree: `/data/2401/a/b.pdf` is the entry `a/b.pdf` of the
 blob of the route `/data/2401`. It keeps an index of the cluster in a SQLite file, reads
 a copy of a blob when another fails, and writes a report of what the cluster holds,
 file by file, with SHA-256 and a comparison with the folders the blobs were made
-from. It is a module of its own, so that what it depends on — SQLite, through cgo —
+from. It lives in a repository of its own, so that what it depends on — SQLite, through cgo —
 is no dependency of this one.
 
 
@@ -1254,10 +1254,6 @@ workflow refuses a tag whose committed documents are stale.
 
 `go test -short ./...` skips the one test that writes a large blob (about 250 MiB
 of temporary files).
-
-`cmd/mskblob-cluster` is a module of its own and is not reached by the commands above:
-its tests run from its folder, `cd cmd/mskblob-cluster && go test .`, and take a C
-compiler in the `PATH`, since it is built with cgo.
 
 The C and Harbour readers have no automated tests.
  `capi/test_hbmskblob.prg` is a

@@ -21,10 +21,6 @@ workflow refuses a tag whose committed documents are stale.
 `go test -short ./...` skips the one test that writes a large blob (about 250 MiB
 of temporary files).
 
-`cmd/mskblob-cluster` is a module of its own and is not reached by the commands above:
-its tests run from its folder, `cd cmd/mskblob-cluster && go test .`, and take a C
-compiler in the `PATH`, since it is built with cgo.
-
 The C and Harbour readers have no automated tests.
  `capi/test_hbmskblob.prg` is a
 program to build with `hbmk2` and run against a blob; see
