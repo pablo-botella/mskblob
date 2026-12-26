@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mkskill>
+  <version-spec params="major:byte,minor:[0-99],build:word">
+    <version major="0" minor="1" build="0" lock="major">
+      <ts></ts>
+    </version>
+    <label key="title" volatile="true" default-to-ts="true"></label>
+    <create file="__publish.bat" git-ignore="true" eol="crlf">
+@echo off
+rem The tag of a module that is not at the root of its repository carries the
+rem folder of the module before the version.
+set TAG=cmd/mskblob-cluster/{$$$ version $$$}
+git rev-parse -q --verify refs/tags/%TAG% &gt;NUL 2&gt;&amp;1 &amp;&amp; goto :exists
+git ls-remote --exit-code --tags origin %TAG% &gt;NUL 2&gt;&amp;1 &amp;&amp; goto :exists
+git tag %TAG%
+git push origin main --tags
+exit /b 0
+:exists
+echo ERROR: tag %TAG% already exists - run -vinc first
+exit /b 1
+</create>
+  </version-spec>
+  <project id="main" name="mskblob-cluster" project-type="Go-CLI">
+    <meta>
+      <module>github.com/pablo-botella/mskblob/cmd/mskblob-cluster</module>
+      <license>MIT</license>
+      <description>Serves and queries a cluster of mskblob blobs, on disk or in an S3-compatible store, as one tree of files. Use when working with the mskblob-cluster command of github.com/pablo-botella/mskblob: its cluster JSON file, routes and copies of a blob, the SQLite index, serve with tokens, addresses that expire, virtual servers by domain with static paths, paths handed to another server and certificates, routes and hosts kept in a database, reload, and the integrity report.</description>
+    </meta>
+    <embed filename="mskblob_cluster_generated_embed.go" module-name="main" embed-version="{$$$ ver:version $$$}"></embed>
+  </project>
+  <version-history max="10">
+  </version-history>
+</mkskill>

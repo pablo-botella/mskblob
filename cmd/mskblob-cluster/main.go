@@ -4,10 +4,17 @@
 // an S3-compatible store. It is the only thing the command is given.
 package main
 
+// The docs of this module — its README, AGENTS.md and skill — are made out of
+// _mkskill/, and so is its version: the first line makes them again, the second
+// writes what the version is written in (__publish.bat) without changing it.
+//go:generate go run github.com/pablo-botella/mkskill/cmd/mkskill -q build
+//go:generate go run github.com/pablo-botella/mkskill/cmd/mkskill -q -vbuild
+
 import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"strings"
 )
 
 const usageText = `mskblob-cluster serves and queries a cluster of blobs as one tree of files.
@@ -99,15 +106,31 @@ row for each file missing on a side or not the same on both. It ends in error wh
 anything is wrong.
 `
 
+// buildVersion is the version of the module this was built from, as Go stamps it:
+// the tag, when installed with one. A build made in a clone has none and says "dev".
+func buildVersion() string {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok || bi.Main.Version == "" || bi.Main.Version == "(devel)" {
+		return "dev"
+	}
+	return bi.Main.Version
+}
+
 func main() {
+	// The commands that write the docs this carries are mkskill's: it runs one
+	// when that is what was asked for.
+	if err, done := MkskillSpec.CheckParams(); done {
+		return
+	} else if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
 	if len(os.Args) == 2 && os.Args[1] == "version" {
-		v := "(unknown)"
-		if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" {
-			v = bi.Main.Version
-		}
-		fmt.Println("mskblob-cluster", v)
+		// What release this says it is, and what was built.
+		fmt.Println("mskblob-cluster " + MkskillSpec.Version + " (" + buildVersion() + ")")
 		return
 	}
+
 	if len(os.Args) >= 2 && os.Args[1] == "token" {
 		if err := cmdToken(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -117,6 +140,7 @@ func main() {
 	}
 	if len(os.Args) < 3 {
 		fmt.Print(usageText)
+		fmt.Printf("\nThe docs this carries, written out:\n\n  %s\n", strings.ReplaceAll(MkskillSpec.Usage(false), "\n", "\n  "))
 		if len(os.Args) > 1 {
 			os.Exit(2)
 		}
@@ -134,6 +158,7 @@ func main() {
 	run, ok := commands[os.Args[1]]
 	if !ok {
 		fmt.Fprintf(os.Stderr, "error: mskblob-cluster has no command %q\n\n%s", os.Args[1], usageText)
+		fmt.Fprintf(os.Stderr, "\nThe docs this carries, written out:\n\n  %s\n", strings.ReplaceAll(MkskillSpec.Usage(false), "\n", "\n  "))
 		os.Exit(2)
 	}
 	if err := work(run, os.Args[2], os.Args[3:]); err != nil {

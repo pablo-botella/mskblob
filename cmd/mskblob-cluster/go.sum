@@ -4,6 +4,8 @@ github.com/go-sql-driver/mysql v1.11.0 h1:0dFnuu2mR7g+8Smo/rL18y1WnTLgVrHttzSahf
 github.com/go-sql-driver/mysql v1.11.0/go.mod h1:evJsoGjlO/9BFsnfXyjtluDYb3OSGzPNOnUaBl/2Dao=
 github.com/mattn/go-sqlite3 v1.14.53 h1:mnTM0owzUMrKuLo+0w51NUiB0ir2Fo7kFXlPt/l3BGs=
 github.com/mattn/go-sqlite3 v1.14.53/go.mod h1:6JTjA44L93a0QCyJef5YvlPoKXntQPjzWv5gtm9sB6w=
+github.com/pablo-botella/mkskill v0.5.5 h1:aW+6Cb58N+8suxnhH6gRCob1e5XVDT6Fgt/xYsg7jY0=
+github.com/pablo-botella/mkskill v0.5.5/go.mod h1:dxULdBJUDKAhf01lcB5Bw3eZK/AxJi2szTrtxPr++Cw=
 github.com/pablo-botella/mskblob v0.5.7/go.mod h1:mlpyEGmoPak2U1P5V5s0dMplUfpwwaL5WkGOUsum9e4=
 github.com/pablo-botella/upin v0.0.1 h1:fvpXBbSwQxpPOPzonW6futeqZaaYC8t3Ka1tcngHzaM=
 github.com/pablo-botella/upin v0.0.1/go.mod h1:i3yKK+7nN7epEHKIt/ZpCKGJGOg0k5bGJqInCw/TEno=

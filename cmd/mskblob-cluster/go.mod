@@ -5,6 +5,7 @@ go 1.26.0
 require (
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/mattn/go-sqlite3 v1.14.53
+	github.com/pablo-botella/mkskill v0.5.5
 	github.com/pablo-botella/mskblob v0.5.7
 	github.com/pablo-botella/upinpfx v0.0.2
 )
